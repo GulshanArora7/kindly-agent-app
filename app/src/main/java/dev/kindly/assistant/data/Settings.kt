@@ -161,10 +161,14 @@ class Settings(context: Context) {
             editor.apply()
         }
 
-    /** What the microphone path needs to check a voice, or null when the check is off or not set up. */
+    /**
+     * What the microphone path needs to check a voice, or null when the owner has the check off.
+     * If the check is on but the voiceprint cannot be read, a lock that nobody passes is returned:
+     * a broken check must refuse, never wave everyone through.
+     */
     fun voiceLockConfig(): VoiceLock? {
         if (!voiceLock) return null
-        return voiceprint?.let { VoiceLock(it, voiceStrictness.threshold) }
+        return VoiceLock(voiceprint ?: FloatArray(0), voiceStrictness.threshold)
     }
 
     // ---- Speech recognition ----

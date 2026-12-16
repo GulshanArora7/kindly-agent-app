@@ -174,7 +174,7 @@ class VoiceIO(
                     }
                     else if (whose == VoiceGuard.Verdict.STRANGER) null to "That didn't sound like my owner, so I ignored it."
                     else if (whose == VoiceGuard.Verdict.TOO_SHORT) null to "That was too short to tell whose voice it was. Say a little more."
-                    else if (whose == VoiceGuard.Verdict.NOT_READY) null to "The voice check isn't ready. Open Kindly's settings."
+                    else if (whose == VoiceGuard.Verdict.NOT_READY) null to "The voice check is on but isn't set up. Open Kindly's settings and record your voice again."
                     else {
                         withContext(Dispatchers.Main) {
                             cue(start = false)

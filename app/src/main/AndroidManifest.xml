@@ -66,7 +66,11 @@
             </intent-filter>
         </service>
 
-        <receiver android:name=".device.RoutineReceiver" android:exported="true">
+        <!-- Closed to other apps: only Kindly's own alarms may say a routine is due. -->
+        <receiver android:name=".device.RoutineReceiver" android:exported="false" />
+
+        <!-- Open, as the system requires for the restart notice, and it does one thing: set the alarms again. -->
+        <receiver android:name=".device.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>

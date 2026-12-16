@@ -9,7 +9,10 @@ import java.net.URL
 import java.security.MessageDigest
 
 /** What Kindly needs to check a voice: the owner's voiceprint and how alike a voice must be. */
-class VoiceLock(val owner: FloatArray, val threshold: Float)
+class VoiceLock(val owner: FloatArray, val threshold: Float) {
+    /** False when the check is on but there is no voiceprint to compare with; then nobody passes. */
+    val usable: Boolean get() = owner.isNotEmpty()
+}
 
 /**
  * "Only respond to my voice". Holds the on-phone speaker model and compares a spoken clip with
@@ -77,6 +80,7 @@ object VoiceGuard {
 
     /** Compares a clip with the owner's voiceprint. Blocking. */
     fun judge(context: Context, pcm: ShortArray, lock: VoiceLock): Pair<Verdict, Float> {
+        if (!lock.usable) return Verdict.NOT_READY to 0f
         val engine = loaded(context) ?: return Verdict.NOT_READY to 0f
         val heard = engine.voiceprint(pcm) ?: return Verdict.TOO_SHORT to 0f
         val score = Voiceprint.similarity(lock.owner, heard)

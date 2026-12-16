@@ -47,9 +47,16 @@ object RoutineScheduler {
     internal fun routineId(intent: Intent): Long? = if (intent.action == ACTION) intent.getLongExtra(EXTRA_ID, -1).takeIf { it >= 0 } else null
 }
 
+/** After a restart every alarm is gone, so they are all set again. It never starts a routine itself. */
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) RoutineScheduler.sync(context)
+    }
+}
+
+/** Receives Kindly's own alarm for a due routine. Not reachable from other apps. */
 class RoutineReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        // After a restart every alarm is gone, so they are all set again; a due routine is handed to the service.
         RoutineScheduler.routineId(intent)?.let { id ->
             Settings(context).routines().firstOrNull { it.id == id && it.enabled }?.let { routine ->
                 AssistantService.instance.value?.routineDue(routine)

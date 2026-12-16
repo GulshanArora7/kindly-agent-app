@@ -204,6 +204,8 @@ class AgentLoop(
         if (shared.isNotEmpty()) {
             listener.onStep("shared from your profile: ${shared.joinToString(", ") { it.label }}", "ok", "Allowed")
         }
+        // Profile details the model asked for by itself during this run, which the owner's request did not mention.
+        val fetched = mutableListOf<ProfileEntry>()
         val shareName = me.displayName.isNotBlank() && Disclosure.needsName(text)
         // Earlier requests go along only when this one points back at them ("call her again", "that one").
         val earlier = if (continuing && recent.isNotEmpty() && FreshStart.refersBack(text)) {
@@ -293,6 +295,8 @@ class AgentLoop(
 
                     is Command.Lookup -> {
                         val found = Disclosure.lookup(me, command.what)
+                        // Details the owner's own words did not bring up are remembered, so typing them anywhere asks first.
+                        fetched += found.filter { it !in shared }
                         shared += found
                         history += if (found.isEmpty()) "${command.describe(screen)} -> nothing is saved under that. Do not stop: search for it as a name in the app or contacts instead, and ask the owner only if that finds nothing."
                         else "${command.describe(screen)} -> ${found.joinToString("; ") { Disclosure.line(it) }}"
@@ -316,6 +320,22 @@ class AgentLoop(
                     }
 
                     else -> {
+                        // Text on a screen could talk the model into fetching a saved detail and typing it
+                        // somewhere. Once the model has fetched details the owner did not mention, every piece
+                        // of typing for the rest of this task is shown to the owner first. Matching the typed
+                        // text against the detail would miss one that was reworded or split across fields.
+                        if (command is Command.Type && fetched.isNotEmpty()) {
+                            _state.value = AgentState.AwaitingConfirmation("Type this?")
+                            val where = SafetyGate.policyFor(screen.pkg, cfg.policies)?.label ?: "this app"
+                            val labels = fetched.map { "\"${it.label}\"" }.distinct().joinToString(", ")
+                            val question = "Should I type \"${command.text.take(80)}\" into $where? I looked up your saved $labels, which you didn't mention in your request."
+                            if (!user.confirm(question)) {
+                                history += "${command.describe(screen)} -> the owner said no. Do not type saved details."
+                                listener.onStep(command.describe(screen), "you said no", "You declined")
+                                break@batch
+                            }
+                            listener.onStep("type after looking up your saved $labels", "ok", "You approved")
+                        }
                         // Never settle for a longer name when the exact one the owner said is right there.
                         if (command is Command.Tap) {
                             val exact = screen.element(command.target)?.let { Names.exactInstead(text, screen, it) }

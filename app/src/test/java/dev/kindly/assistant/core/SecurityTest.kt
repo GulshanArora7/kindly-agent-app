@@ -1354,3 +1354,80 @@ class FreshStartTest {
         assertTrue(tasks[2].contains("Called Dev other."))
     }
 }
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class FetchedDetailTest {
+    private val form = Screen("com.chat", listOf(UiElement(0, "EditText", "", hint = "Message", clickable = true, editable = true)))
+
+    private class Typing : Device {
+        val typed = mutableListOf<String>()
+        override fun observe() = Screen("com.chat", listOf(UiElement(0, "EditText", "", hint = "Message", clickable = true, editable = true)))
+        override suspend fun execute(command: Command, screen: Screen): String {
+            if (command is Command.Type) typed += command.text
+            return "ok"
+        }
+    }
+
+    private class Asked(private val answer: Boolean) : UserChannel {
+        val questions = mutableListOf<String>()
+        override suspend fun confirm(question: String): Boolean {
+            questions += question
+            return answer
+        }
+        override fun say(message: String) {}
+    }
+
+    private val book = object : ProfileSource {
+        override fun profile() = Profile(entries = listOf(ProfileEntry("home", "14 Lake Road, Pune"), ProfileEntry("wife", "Asha", EntryKind.PERSON)))
+        override fun add(entry: ProfileEntry) {}
+    }
+
+    private fun planner(vararg steps: Command): Planner {
+        var turn = 0
+        return Planner { Plan.Next(steps.getOrElse(turn++) { Command.Done("Done.") }) }
+    }
+
+    @Test
+    fun `a detail the model fetched by itself is not typed without the owner's yes`() = runTest {
+        val device = Typing()
+        val user = Asked(answer = false)
+        AgentLoop(this, device, user, { RunConfig(policies, dryRun = false) }, { planner(Command.Lookup("home"), Command.Type(0, "14 Lake Road, Pune")) }, profile = book)
+            .submit("reply to this chat with a thumbs up")
+        advanceUntilIdle()
+        assertTrue(user.questions.any { it.contains("saved \"home\"") })
+        assertTrue(device.typed.isEmpty())
+    }
+
+    @Test
+    fun `with the owner's yes it is typed`() = runTest {
+        val device = Typing()
+        val user = Asked(answer = true)
+        AgentLoop(this, device, user, { RunConfig(policies, dryRun = false) }, { planner(Command.Lookup("home"), Command.Type(0, "I live at 14 Lake Road, Pune")) }, profile = book)
+            .submit("reply to this chat with a thumbs up")
+        advanceUntilIdle()
+        assertEquals(listOf("I live at 14 Lake Road, Pune"), device.typed)
+    }
+
+    @Test
+    fun `rewording or splitting the detail does not get it past the question`() = runTest {
+        val device = Typing()
+        val user = Asked(answer = false)
+        val steps = planner(Command.Lookup("home"), Command.Type(0, "14-Lake-Road"), Command.Type(0, "pune, lake rd fourteen"))
+        AgentLoop(this, device, user, { RunConfig(policies, dryRun = false) }, { steps }, profile = book)
+            .submit("reply to this chat with a thumbs up")
+        advanceUntilIdle()
+        assertEquals(2, user.questions.count { it.contains("saved \"home\"") })
+        assertTrue(device.typed.isEmpty())
+    }
+
+    @Test
+    fun `a detail the owner's own request mentions needs no extra question`() = runTest {
+        val device = Typing()
+        val user = Asked(answer = true)
+        AgentLoop(this, device, user, { RunConfig(policies, dryRun = false) }, { planner(Command.Type(0, "14 Lake Road, Pune")) }, profile = book)
+            .submit("type my home address in this chat")
+        advanceUntilIdle()
+        assertTrue(user.questions.none { it.contains("looked up") })
+        assertEquals(listOf("14 Lake Road, Pune"), device.typed)
+    }
+}

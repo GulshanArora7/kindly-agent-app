@@ -166,3 +166,12 @@ internal object WakeFiles {
         return ShortArray(0)
     }
 }
+
+/** The voice check must refuse, not step aside, when it has nothing to compare with. */
+class VoiceLockTest {
+    @Test
+    fun `a lock without a voiceprint is not usable, so nobody passes it`() {
+        assertTrue(!VoiceLock(FloatArray(0), 0.44f).usable)
+        assertTrue(VoiceLock(FloatArray(256) { 0.1f }, 0.44f).usable)
+    }
+}
