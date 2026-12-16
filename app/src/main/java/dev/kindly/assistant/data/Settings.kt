@@ -1,0 +1,360 @@
+package dev.kindly.assistant.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import dev.kindly.assistant.core.AppPolicy
+import dev.kindly.assistant.core.EntryKind
+import dev.kindly.assistant.core.Profile
+import dev.kindly.assistant.core.ProfileEntry
+import dev.kindly.assistant.core.ReplyLanguage
+import dev.kindly.assistant.core.Routine
+import dev.kindly.assistant.core.Tone
+import dev.kindly.assistant.core.VoiceStrictness
+import dev.kindly.assistant.core.Voiceprint
+import dev.kindly.assistant.device.SttConfig
+import dev.kindly.assistant.device.VoiceLock
+import dev.kindly.assistant.device.WhisperSize
+import dev.kindly.assistant.device.SttEngine
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** A model provider the user can pick. Only Claude has a default model; the others need a name typed in. */
+enum class Provider(val label: String, val baseUrl: String, val defaultModel: String, val modelHint: String) {
+    ANTHROPIC("Claude (Anthropic)", "", "claude-opus-5-5", "claude-opus-5-5"),
+    OPENAI("OpenAI", "https://api.openai.com/v1", "", "Model name from your OpenAI account"),
+    OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1", "", "vendor/model, as listed on OpenRouter"),
+    GEMINI("Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "", "Model name from Google AI Studio"),
+    CUSTOM("Custom (OpenAI-compatible)", "", "", "Model name on your server"),
+}
+
+private const val MAX_ENTRIES = 60
+private const val MAX_NOTE_LENGTH = 140
+
+class Settings(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    var provider: Provider
+        get() = runCatching { Provider.valueOf(prefs.getString("provider", null) ?: "") }
+            .getOrDefault(Provider.ANTHROPIC)
+        set(value) = prefs.edit().putString("provider", value.name).apply()
+
+    fun model(p: Provider): String = prefs.getString("model_${p.name}", null) ?: p.defaultModel
+
+    fun setModel(p: Provider, model: String) =
+        prefs.edit().putString("model_${p.name}", model.trim()).apply()
+
+    var customBaseUrl: String
+        get() = prefs.getString("custom_base_url", "") ?: ""
+        set(value) = prefs.edit().putString("custom_base_url", value.trim().trimEnd('/')).apply()
+
+    /** On by default: the assistant says what it would do and touches nothing, until you turn this off. */
+    var dryRun: Boolean
+        get() = prefs.getBoolean("dry_run", true)
+        set(value) = prefs.edit().putBoolean("dry_run", value).apply()
+
+    /** Ask for the screen lock before any change that gives the assistant more room. */
+    var protectSettings: Boolean
+        get() = prefs.getBoolean("protect_settings", true)
+        set(value) = prefs.edit().putBoolean("protect_settings", value).apply()
+
+    /** The most model requests allowed in one day, so a task that goes wrong cannot run up a bill. */
+    var dailyLimit: Int
+        get() = prefs.getInt("daily_limit", 300)
+        set(value) = prefs.edit().putInt("daily_limit", value).apply()
+
+    val usedToday: Int
+        get() = if (prefs.getString("usage_day", null) == today()) prefs.getInt("usage_count", 0) else 0
+
+    /** Counts one model request against today's limit. False when the limit is already reached. */
+    @Synchronized
+    fun takeModelCall(): Boolean {
+        val used = usedToday
+        if (used >= dailyLimit) return false
+        prefs.edit().putString("usage_day", today()).putInt("usage_count", used + 1).apply()
+        return true
+    }
+
+    private fun today(): String = java.time.LocalDate.now().toString()
+
+    var introSeen: Boolean
+        get() = prefs.getBoolean("intro_seen", false)
+        set(value) = prefs.edit().putBoolean("intro_seen", value).apply()
+
+    /** Let a spoken "yes" or "no" answer the Allow / Cancel prompt. */
+    var voiceConfirm: Boolean
+        get() = prefs.getBoolean("voice_confirm", true)
+        set(value) = prefs.edit().putBoolean("voice_confirm", value).apply()
+
+    /** Show the small round button over other apps. */
+    var floatingButton: Boolean
+        // Off unless chosen: Kindly appears when called and stays out of the way otherwise.
+        get() = prefs.getBoolean("always_on_button", false)
+        set(value) = prefs.edit().putBoolean("always_on_button", value).apply()
+
+    /** After each task, listen for the next request without being asked. */
+    var conversation: Boolean
+        get() = prefs.getBoolean("conversation", true)
+        set(value) = prefs.edit().putBoolean("conversation", value).apply()
+
+    /** Let the assistant place ordinary phone calls, after asking each time. Off until switched on. */
+    var allowCalls: Boolean
+        get() = prefs.getBoolean("allow_calls", false)
+        set(value) = prefs.edit().putBoolean("allow_calls", value).apply()
+
+    // ---- Routines and hands-free ----
+
+    fun routines(): List<Routine> {
+        val raw = prefs.getString("routines", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val days = o.optJSONArray("days") ?: JSONArray()
+                Routine(
+                    id = o.getLong("id"), text = o.getString("text"), hour = o.getInt("hour"), minute = o.getInt("minute"),
+                    days = (0 until days.length()).map { days.getInt(it) }.toSet(),
+                    enabled = o.optBoolean("enabled", true), askFirst = o.optBoolean("askFirst", true),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveRoutines(list: List<Routine>) {
+        val arr = JSONArray()
+        list.forEach { r ->
+            arr.put(
+                JSONObject().put("id", r.id).put("text", r.text).put("hour", r.hour).put("minute", r.minute)
+                    .put("days", JSONArray(r.days.sorted())).put("enabled", r.enabled).put("askFirst", r.askFirst)
+            )
+        }
+        prefs.edit().putString("routines", arr.toString()).apply()
+    }
+
+    /** Listen for "Kindly, ..." while the phone is unlocked. Off until switched on. */
+    var wakeWord: Boolean
+        get() = prefs.getBoolean("wake_word", false)
+        set(value) = prefs.edit().putBoolean("wake_word", value).apply()
+
+    // ---- Only respond to my voice ----
+
+    var voiceLock: Boolean
+        get() = prefs.getBoolean("voice_lock", false)
+        set(value) = prefs.edit().putBoolean("voice_lock", value).apply()
+
+    var voiceStrictness: VoiceStrictness
+        get() = runCatching { VoiceStrictness.valueOf(prefs.getString("voice_strictness", null) ?: "") }.getOrDefault(VoiceStrictness.BALANCED)
+        set(value) = prefs.edit().putString("voice_strictness", value.name).apply()
+
+    /** The owner's voiceprint, stored encrypted. Null until a voice has been set up. */
+    var voiceprint: FloatArray?
+        get() = prefs.getString("voiceprint", null)?.let { runCatching { Crypto.decrypt(it) }.getOrNull() }?.let { Voiceprint.decode(it) }
+        set(value) {
+            val editor = prefs.edit()
+            if (value == null) editor.remove("voiceprint") else editor.putString("voiceprint", Crypto.encrypt(Voiceprint.encode(value)))
+            editor.apply()
+        }
+
+    /** What the microphone path needs to check a voice, or null when the check is off or not set up. */
+    fun voiceLockConfig(): VoiceLock? {
+        if (!voiceLock) return null
+        return voiceprint?.let { VoiceLock(it, voiceStrictness.threshold) }
+    }
+
+    // ---- Speech recognition ----
+
+    var sttEngine: SttEngine
+        get() = runCatching { SttEngine.valueOf(prefs.getString("stt_engine", null) ?: "") }.getOrDefault(SttEngine.PHONE)
+        set(value) = prefs.edit().putString("stt_engine", value.name).apply()
+
+    var sttBaseUrl: String
+        get() = prefs.getString("stt_base_url", null) ?: "https://api.openai.com/v1"
+        set(value) = prefs.edit().putString("stt_base_url", value.trim().trimEnd('/')).apply()
+
+    var sttModel: String
+        get() = prefs.getString("stt_model", null) ?: "whisper-1"
+        set(value) = prefs.edit().putString("stt_model", value.trim()).apply()
+
+    var sttLanguage: String
+        get() = prefs.getString("stt_language", "") ?: ""
+        set(value) = prefs.edit().putString("stt_language", value.trim()).apply()
+
+    /** Stored encrypted, like the model keys. */
+    var sttKey: String
+        get() = prefs.getString("stt_key", null)?.let { runCatching { Crypto.decrypt(it) }.getOrDefault("") } ?: ""
+        set(value) {
+            val editor = prefs.edit()
+            if (value.isBlank()) editor.remove("stt_key") else editor.putString("stt_key", Crypto.encrypt(value.trim()))
+            editor.apply()
+        }
+
+    var sttLocalSize: WhisperSize
+        get() = runCatching { WhisperSize.valueOf(prefs.getString("stt_local_size", null) ?: "") }.getOrDefault(WhisperSize.BASE)
+        set(value) = prefs.edit().putString("stt_local_size", value.name).apply()
+
+    fun sttConfig() = SttConfig(sttEngine, sttBaseUrl, sttModel, sttKey, sttLanguage, sttLocalSize, speechHints())
+
+    /**
+     * Words the owner is likely to say: the assistant's name, their allowed apps and the people
+     * in their profile. Given to the on-phone speech model so it spells them right. Never sent anywhere.
+     */
+    fun speechHints(includeName: Boolean = true): List<String> {
+        val me = profile
+        val people = me.entries.filter { it.kind == EntryKind.PERSON }.map { it.value }
+        return ((if (includeName) listOf("Kindly") else emptyList()) + listOf("call", "open", "send") + policies().map { it.label } + people)
+            .map { it.trim() }.filter { it.isNotBlank() }.distinct().take(40)
+    }
+
+    var speakReplies: Boolean
+        get() = prefs.getBoolean("speak_replies", true)
+        set(value) = prefs.edit().putBoolean("speak_replies", value).apply()
+
+    /** API keys are encrypted with a key held in the Android Keystore; they never leave it in plain form on disk. */
+    fun apiKey(p: Provider): String {
+        val stored = prefs.getString("key_${p.name}", null) ?: return ""
+        return runCatching { Crypto.decrypt(stored) }.getOrDefault("")
+    }
+
+    fun setApiKey(p: Provider, key: String) {
+        val trimmed = key.trim()
+        val editor = prefs.edit()
+        if (trimmed.isEmpty()) editor.remove("key_${p.name}") else editor.putString("key_${p.name}", Crypto.encrypt(trimmed))
+        editor.apply()
+    }
+
+    /**
+     * Who the owner is to Kindly. Stored encrypted. Only the parts a request needs are ever sent
+     * to a model; that choice is made in [dev.kindly.assistant.core.Disclosure].
+     */
+    var profile: Profile
+        get() {
+            val stored = prefs.getString("profile", null)?.let { runCatching { Crypto.decrypt(it) }.getOrNull() }
+            val saved = stored?.let { runCatching { decodeProfile(JSONObject(it)) }.getOrNull() } ?: Profile()
+            // Notes kept by earlier versions become ordinary entries.
+            val old = prefs.getString("notes", null)?.let { raw ->
+                runCatching { JSONArray(raw).let { arr -> (0 until arr.length()).map { arr.getString(it) } } }.getOrNull()
+            }.orEmpty()
+            return if (old.isEmpty()) saved else saved.copy(entries = saved.entries + old.map { ProfileEntry("note", it) })
+        }
+        set(value) {
+            val json = JSONObject()
+                .put("name", value.name.trim())
+                .put("callMe", value.callMe.trim())
+                .put("tone", value.tone.name)
+                .put("language", value.language.name)
+                .put("useName", value.useName)
+                .put("entries", JSONArray().also { arr ->
+                    value.entries.take(MAX_ENTRIES).forEach { e ->
+                        arr.put(JSONObject().put("label", e.label).put("value", e.value).put("kind", e.kind.name).put("private", e.private))
+                    }
+                })
+            prefs.edit().putString("profile", Crypto.encrypt(json.toString())).remove("notes").apply()
+        }
+
+    private fun decodeProfile(o: JSONObject): Profile {
+        val arr = o.optJSONArray("entries") ?: JSONArray()
+        return Profile(
+            name = o.optString("name"),
+            callMe = o.optString("callMe"),
+            tone = runCatching { Tone.valueOf(o.optString("tone")) }.getOrDefault(Tone.FRIENDLY),
+            language = runCatching { ReplyLanguage.valueOf(o.optString("language")) }.getOrDefault(ReplyLanguage.MATCH),
+            useName = o.optBoolean("useName", true),
+            entries = (0 until arr.length()).map { i ->
+                val e = arr.getJSONObject(i)
+                ProfileEntry(
+                    e.optString("label"), e.optString("value"),
+                    runCatching { EntryKind.valueOf(e.optString("kind")) }.getOrDefault(EntryKind.THING),
+                    e.optBoolean("private", false),
+                )
+            },
+        )
+    }
+
+    @Synchronized
+    fun addProfileEntry(entry: ProfileEntry) {
+        val clean = entry.copy(label = entry.label.trim().take(40), value = entry.value.trim().take(MAX_NOTE_LENGTH))
+        if (clean.value.isEmpty()) return
+        val current = profile
+        // A new value for the same label replaces the old one, except for free-form notes.
+        val kept = current.entries.filterNot {
+            it.label.equals(clean.label, ignoreCase = true) && (clean.label != "note" || it.value.equals(clean.value, ignoreCase = true))
+        }
+        profile = current.copy(entries = kept + clean)
+    }
+
+    fun policies(): List<AppPolicy> {
+        val raw = prefs.getString("policies", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                AppPolicy(
+                    pkg = o.getString("pkg"),
+                    label = o.optString("label", o.getString("pkg")),
+                    canRead = o.optBoolean("read", true),
+                    canTap = o.optBoolean("tap", true),
+                    canType = o.optBoolean("type", false),
+                    blockSensitive = o.optBoolean("block", false),
+                    confirmEveryStep = o.optBoolean("every", false),
+                    canSee = o.optBoolean("see", false),
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun savePolicies(list: List<AppPolicy>) {
+        val arr = JSONArray()
+        list.forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("pkg", p.pkg)
+                    .put("label", p.label)
+                    .put("read", p.canRead)
+                    .put("tap", p.canTap)
+                    .put("type", p.canType)
+                    .put("block", p.blockSensitive)
+                    .put("every", p.confirmEveryStep)
+                    .put("see", p.canSee)
+            )
+        }
+        prefs.edit().putString("policies", arr.toString()).apply()
+    }
+}
+
+private object Crypto {
+    private const val ALIAS = "kindly_api_keys"
+    private const val IV_BYTES = 12
+
+    private fun key(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build()
+        )
+        return generator.generateKey()
+    }
+
+    fun encrypt(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key())
+        val encrypted = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
+    }
+
+    fun decrypt(data: String): String {
+        val raw = Base64.decode(data, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, raw, 0, IV_BYTES))
+        return String(cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES), Charsets.UTF_8)
+    }
+}
