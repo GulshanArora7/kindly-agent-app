@@ -1,8 +1,7 @@
 name: Build
 
+# Checks every pull request. Changes that land on main are built and published by release.yml.
 on:
-  push:
-    branches: [main]
   pull_request:
 
 permissions:

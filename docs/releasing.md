@@ -1,0 +1,75 @@
+# Releasing
+
+Every change that lands on `main` is tested, built as a signed APK and published on the
+Releases page by `.github/workflows/release.yml`. The release is named after `versionName` in
+`app/build.gradle.kts`.
+
+## Publishing a new version
+
+1. Raise `versionCode` by one and set the new `versionName` in `app/build.gradle.kts`.
+2. Merge to `main`.
+
+A push to `main` without a version change rebuilds and replaces the files of the current
+release.
+
+## The signing key
+
+Android only installs an update over an existing app when both are signed with the same key.
+The key is therefore the one thing that must never be lost and never be published.
+
+- It is not in this repository, and `.gitignore` keeps `*.jks`, `*.keystore` and
+  `keystore.properties` out.
+- The maintainer keeps the keystore file and its password somewhere safe, with a backup.
+- If it is lost, a new key has to be made and everyone has to uninstall the app before
+  installing the next version, which erases their settings.
+
+## Setting up the automatic build
+
+The workflow reads the key from four repository secrets
+(GitHub: Settings, Secrets and variables, Actions, New repository secret):
+
+| Secret | Value |
+|---|---|
+| `KINDLY_KEYSTORE_BASE64` | The keystore file, base64-encoded: `base64 -i kindly-release.jks` |
+| `KINDLY_KEYSTORE_PASSWORD` | The keystore password |
+| `KINDLY_KEY_ALIAS` | The key's alias |
+| `KINDLY_KEY_PASSWORD` | The key's password |
+
+Without them the release job stops with a message saying so; nothing unsigned is published.
+
+## Building a release on your own machine
+
+Create `keystore.properties` in the project folder (it is ignored by git):
+
+```properties
+storeFile=/absolute/path/to/kindly-release.jks
+storePassword=...
+keyAlias=...
+keyPassword=...
+```
+
+Then:
+
+```bash
+./gradlew assembleRelease
+```
+
+The APK is written to `app/build/outputs/apk/release/app-release.apk`. Without
+`keystore.properties` the release build is left unsigned and cannot be installed.
+
+## Checking a published APK
+
+```bash
+apksigner verify --print-certs kindly-<version>.apk
+```
+
+The signer's SHA-256 certificate digest for official builds is:
+
+```
+3b33e8361dc5b5d0e6693e82be23a6db2e92532bd5a3d7e3639efbca05efd2e7
+```
+
+## Not done yet
+
+Release builds are not shrunk. Shrinking would make the APK smaller, but it needs keep-rules
+for the on-phone model runtime and has to be proven on phones first.

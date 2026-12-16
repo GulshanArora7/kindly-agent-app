@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/GulshanArora7/kindly-agent-app/actions/workflows/build.yml"><img alt="Build" src="https://github.com/GulshanArora7/kindly-agent-app/actions/workflows/build.yml/badge.svg"></a>
+  <a href="https://github.com/GulshanArora7/kindly-app/actions/workflows/build.yml"><img alt="Build" src="https://github.com/GulshanArora7/kindly-app/actions/workflows/build.yml/badge.svg"></a>
   <img alt="Licence: AGPL-3.0" src="https://img.shields.io/badge/licence-AGPL--3.0-blue">
   <img alt="Android 9+" src="https://img.shields.io/badge/Android-9%2B-3ddc84">
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-2.0-7f52ff">
@@ -95,13 +95,23 @@ Kindly:  "It's ₹68 in the first app and ₹72 in the second."
 
 Kindly only reports what it wrote down from the screen. If it could not find a price, it says so.
 
+## Download
+
+A signed APK of the latest version is on the
+[Releases page](https://github.com/GulshanArora7/kindly-app/releases). Download
+`kindly-<version>.apk` to your phone and open it; the phone will ask you to allow installing
+from outside a store. Then follow the four setup steps under [Quick start](#quick-start).
+
+Each release also carries a `.sha256` file, so you can check the download is the file that was
+built.
+
 ## Quick start
 
-You need JDK 17, the Android SDK, and a phone running Android 9 or later.
+To build it yourself you need JDK 17, the Android SDK, and a phone running Android 9 or later.
 
 ```bash
-git clone https://github.com/GulshanArora7/kindly-agent-app.git
-cd kindly-agent-app
+git clone https://github.com/GulshanArora7/kindly-app.git
+cd kindly-app
 
 # Tell the build where your Android SDK is (skip if ANDROID_HOME is already set)
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties     # macOS

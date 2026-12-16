@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,9 +20,34 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    // The release key never lives in the repository. It is read from keystore.properties
+    // (ignored by git) on the maintainer's machine, or from environment variables in the
+    // automatic build. Without either, release builds are left unsigned.
+    val signing = Properties().apply {
+        val file = rootProject.file("keystore.properties")
+        if (file.exists()) file.inputStream().use { load(it) }
+    }
+    fun secret(name: String, variable: String): String? =
+        signing.getProperty(name)?.takeIf { it.isNotBlank() } ?: System.getenv(variable)?.takeIf { it.isNotBlank() }
+    val releaseStore = secret("storeFile", "KINDLY_KEYSTORE_FILE")
+
+    signingConfigs {
+        if (releaseStore != null) {
+            create("release") {
+                storeFile = file(releaseStore)
+                storePassword = secret("storePassword", "KINDLY_KEYSTORE_PASSWORD")
+                keyAlias = secret("keyAlias", "KINDLY_KEY_ALIAS")
+                keyPassword = secret("keyPassword", "KINDLY_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // Not shrunk yet: shrinking needs keep-rules for the model runtime and has to be
+            // proven on phones first.
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
     compileOptions {
