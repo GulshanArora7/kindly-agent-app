@@ -155,8 +155,9 @@ class WakeCapture(
         private const val PREROLL = SAMPLE_RATE * 4 / 10
         private const val SLEEP_AFTER = SAMPLE_RATE * 12 / 10
         private const val GAP_AFTER_NAME = SAMPLE_RATE / 10
-        private const val WAIT_FOR_REQUEST = SAMPLE_RATE * 12 / 10
-        private const val QUIET_TO_FINISH = SAMPLE_RATE * 8 / 10
+        // People pause after the name and in the middle of a sentence. Shorter waits cut requests in half.
+        private const val WAIT_FOR_REQUEST = SAMPLE_RATE * 18 / 10
+        private const val QUIET_TO_FINISH = SAMPLE_RATE * 11 / 10
         private const val LONGEST = SAMPLE_RATE * 20
         private const val TAIL = SAMPLE_RATE / 5
         private const val LEAD = SAMPLE_RATE / 5

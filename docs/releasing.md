@@ -6,7 +6,7 @@ Releases page by `.github/workflows/release.yml`. The release is named after `ve
 
 ## Publishing a new version
 
-1. Raise `versionCode` by one and set the new `versionName` in `app/build.gradle.kts`.
+1. In `app/build.gradle.kts`, raise `versionCode` by one and set `appVersion` to the new version. The built files take their name from it.
 2. Merge to `main`.
 
 A push to `main` without a version change rebuilds and replaces the files of the current
@@ -54,7 +54,7 @@ Then:
 ./gradlew assembleRelease
 ```
 
-The APK is written to `app/build/outputs/apk/release/app-release.apk`. Without
+The APK is written to `app/build/outputs/apk/release/kindly-0.1.0-release.apk`. Without
 `keystore.properties` the release build is left unsigned and cannot be installed.
 
 ## Checking a published APK
@@ -69,7 +69,10 @@ The signer's SHA-256 certificate digest for official builds is:
 3b33e8361dc5b5d0e6693e82be23a6db2e92532bd5a3d7e3639efbca05efd2e7
 ```
 
-## Not done yet
+## Size
 
-Release builds are not shrunk. Shrinking would make the APK smaller, but it needs keep-rules
-for the on-phone model runtime and has to be proven on phones first.
+Release builds are shrunk: unused code and resources are stripped, which brings the APK to about
+27 MB. Most of what remains is the on-phone model runtime (about 18 MB) and the keyword model
+(about 5 MB). The rules that keep what native code needs are in `app/proguard-rules.pro`. A
+shrunk build can fail in ways a debug build does not, so try a release build on a phone before
+publishing it.

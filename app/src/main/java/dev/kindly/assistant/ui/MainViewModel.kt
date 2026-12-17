@@ -1,5 +1,9 @@
 package dev.kindly.assistant.ui
 
+import dev.kindly.assistant.device.MicUse
+import kotlinx.coroutines.delay
+import android.os.Build
+import dev.kindly.assistant.core.Catalog
 import android.Manifest
 import android.app.Application
 import android.app.KeyguardManager
@@ -12,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.kindly.assistant.core.Connection
 import dev.kindly.assistant.core.AppPolicy
 import dev.kindly.assistant.core.AppRisk
 import dev.kindly.assistant.core.AppRules
@@ -26,13 +31,13 @@ import dev.kindly.assistant.core.Voiceprint
 import dev.kindly.assistant.data.ActivityLog
 import dev.kindly.assistant.data.Provider
 import dev.kindly.assistant.data.Settings
+import dev.kindly.assistant.device.Look
+import dev.kindly.assistant.device.connections.PhoneConnections
 import dev.kindly.assistant.device.AssistantService
 import dev.kindly.assistant.device.RoutineScheduler
 import dev.kindly.assistant.device.SpeechCapture
 import dev.kindly.assistant.device.SttEngine
 import dev.kindly.assistant.device.VoiceGuard
-import dev.kindly.assistant.device.WhisperModels
-import dev.kindly.assistant.device.WhisperSize
 import dev.kindly.assistant.llm.LlmFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -47,7 +52,10 @@ data class InstalledApp(val pkg: String, val label: String)
 sealed interface Enrolment {
     data object Idle : Enrolment
     data class Downloading(val percent: Int) : Enrolment
-    data class Speak(val number: Int, val total: Int, val phrase: String, val retry: Boolean) : Enrolment
+    /** Where one recording has got to, so the screen can always say whether it is listening. */
+    enum class Stage { GET_READY, LISTENING, GOT_IT, MISSED }
+
+    data class Speak(val number: Int, val total: Int, val phrase: String, val stage: Stage = Stage.LISTENING, val retry: Boolean) : Enrolment
     data object Done : Enrolment
     data class Failed(val message: String) : Enrolment
 }
@@ -145,6 +153,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         storeRoutines(routines.filterNot { it.id == routine.id })
     }
 
+    var look by mutableStateOf(settings.look.also { show(it) })
+        private set
+
+    var displaySize by mutableStateOf((Scale.entries.firstOrNull { it.name == settings.displaySize } ?: Scale.REGULAR).also { rescale(it) })
+        private set
+
+    fun updateDisplaySize(value: Scale) {
+        displaySize = value
+        settings.displaySize = value.name
+        rescale(value)
+    }
+
+    fun updateLook(value: Look) {
+        look = value
+        settings.look = value
+        show(value)
+    }
+
+    /** The direct connection that could stand in for this app's screen, if Kindly has one for that kind of app. */
+    fun connectionFor(pkg: String): Connection? = PhoneConnections.offeredBy(getApplication(), pkg)
+
     var wakeWord by mutableStateOf(settings.wakeWord)
         private set
 
@@ -199,16 +228,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     enrolment = Enrolment.Downloading(0)
                     withContext(Dispatchers.IO) { VoiceGuard.download(app) { percent -> enrolment = Enrolment.Downloading(percent) } }
                 }
+                // Hands-free listening steps aside: the phrases contain Kindly's name, and on some phones
+                // two listeners cannot share the microphone.
+                MicUse.reserved = true
+                delay(600)
                 val samples = mutableListOf<FloatArray>()
                 ENROL_PHRASES.forEachIndexed { index, phrase ->
                     var print: FloatArray? = null
                     var tries = 0
                     while (print == null) {
-                        if (++tries > 3) throw UserFacingException("I couldn't hear that clearly. Try again somewhere quieter.")
-                        enrolment = Enrolment.Speak(index + 1, ENROL_PHRASES.size, phrase, retry = tries > 1)
+                        if (++tries > 3) throw UserFacingException("I couldn't hear that clearly. Try again somewhere quieter, holding the phone as you normally would.")
+                        fun show(stage: Enrolment.Stage) {
+                            enrolment = Enrolment.Speak(index + 1, ENROL_PHRASES.size, phrase, stage, retry = tries > 1)
+                        }
+                        // A moment to read the phrase before the microphone opens.
+                        show(Enrolment.Stage.GET_READY)
+                        delay(1100)
+                        show(Enrolment.Stage.LISTENING)
                         print = withContext(Dispatchers.IO) {
                             SpeechCapture.record(keepGoing = { isActive })?.let { VoiceGuard.voiceprint(app, it.pcm) }
                         }
+                        show(if (print != null) Enrolment.Stage.GOT_IT else Enrolment.Stage.MISSED)
+                        delay(if (print != null) 800 else 1400)
                     }
                     samples += print
                 }
@@ -229,6 +270,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 enrolment = Enrolment.Failed(e.message ?: "That didn't work.")
             } catch (e: Exception) {
                 enrolment = Enrolment.Failed("That didn't work: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                MicUse.reserved = false
             }
         }
     }
@@ -258,56 +301,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var sttUnsaved by mutableStateOf(false)
         private set
-    var sttLocalSize by mutableStateOf(settings.sttLocalSize)
+    var sttNote by mutableStateOf<String?>(
+        // Said once, after an update took on-phone Whisper away from a phone that had the voice check on.
+        if (settings.voiceCheckDropped) "On-phone Whisper has been removed. \"Only respond to my voice\" is now off: on this Android version it needs Whisper through a service." else null,
+    )
         private set
-
-    /** Progress of the on-phone model download from 0 to 100, or null when nothing is downloading. */
-    var whisperDownload by mutableStateOf<Int?>(null)
-        private set
-    var sttNote by mutableStateOf<String?>(null)
-        private set
-
-    fun isWhisperReady(size: WhisperSize): Boolean = WhisperModels.isReady(getApplication(), size)
-
-    fun selectWhisperSize(size: WhisperSize) {
-        val apply = {
-            sttLocalSize = size
-            settings.sttLocalSize = size
-        }
-        if (isWhisperReady(size)) apply() else downloadWhisper(size, apply)
-        service.value?.warmSpeech()
-    }
-
-    private fun downloadWhisper(size: WhisperSize, then: () -> Unit) {
-        if (whisperDownload != null) return
-        whisperDownload = 0
-        sttNote = null
-        viewModelScope.launch {
-            try {
-                withContext(Dispatchers.IO) { WhisperModels.download(getApplication(), size) { whisperDownload = it } }
-                then()
-                sttNote = "The ${size.label.lowercase()} model is ready."
-            } catch (e: UserFacingException) {
-                sttNote = e.message
-            } catch (e: Exception) {
-                sttNote = "The download failed: ${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                whisperDownload = null
-            }
-        }
-    }
 
     /** Switching to Whisper sends your voice to a service, so it needs the screen lock. */
     fun selectSttEngine(value: SttEngine) {
         val apply = {
             sttEngine = value
             settings.sttEngine = value
+            settings.voiceCheckDropped = false
+            sttNote = null
         }
         when {
-            // The voice check needs Kindly's own recording, which only the Whisper engines use.
-            voiceLock && !value.recordsItself -> sttNote = "Turn off \"Only respond to my voice\" before choosing this engine."
+            // Before Android 13 the phone's recogniser cannot be given Kindly's own recording, which the voice check needs.
+            voiceLock && !value.canCheckVoice -> sttNote = "On this Android version, \"Only respond to my voice\" needs Whisper through a service. Turn it off before choosing this engine."
             value == SttEngine.WHISPER -> guarded("Send your voice to a transcription service", apply)
-            value == SttEngine.LOCAL && !WhisperModels.isReady(getApplication(), sttLocalSize) -> downloadWhisper(sttLocalSize) { apply() }
             else -> apply()
         }
     }
@@ -332,9 +343,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (sttBaseUrl.trim().trimEnd('/') != settings.sttBaseUrl) guarded("Change where your voice is sent", store) else store()
     }
 
+    /** Letting a spoken "yes" approve things is a loosening: anyone in earshot could say it. */
     fun updateVoiceConfirm(value: Boolean) {
-        voiceConfirm = value
-        settings.voiceConfirm = value
+        val apply = {
+            voiceConfirm = value
+            settings.voiceConfirm = value
+        }
+        if (value) guarded("Let a spoken yes approve things", apply) else apply()
     }
     var protectSettings by mutableStateOf(settings.protectSettings)
         private set
@@ -489,8 +504,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             modelNote = "Saved."
             then()
         }
-        // A new server address changes where screen text goes, so it needs the screen lock.
-        if (customBaseUrl.trim().trimEnd('/') != settings.customBaseUrl) guarded("Change where screen text is sent", store) else store()
+        // A new server address or a new key changes where screen text goes and who pays for it, so it needs the screen lock.
+        val moved = customBaseUrl.trim().trimEnd('/') != settings.customBaseUrl
+        val rekeyed = apiKey.trim() != settings.apiKey(provider)
+        if (moved || rekeyed) guarded(if (moved) "Change where screen text is sent" else "Change the model key", store) else store()
     }
 
     /** Saves, then sends one tiny request to check that the key and the model name are accepted. */
@@ -522,6 +539,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (value) apply() else guarded("Let the assistant act for real", apply)
     }
 
+    var strictPrivacy by mutableStateOf(settings.strictPrivacy)
+        private set
+
+    /** Hiding more is always allowed; hiding less goes through the settings lock. */
+    fun updateStrictPrivacy(value: Boolean) {
+        val apply = {
+            strictPrivacy = value
+            settings.strictPrivacy = value
+        }
+        if (value) apply() else guarded("Send phone numbers and email addresses to the model again", apply)
+    }
+
     fun updateProtectSettings(value: Boolean) {
         val apply = {
             protectSettings = value
@@ -545,18 +574,55 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- Allowed apps ----
 
-    fun addApp(policy: AppPolicy) {
+    /**
+     * An app works through its screen unless Kindly really has a connection for that kind of app.
+     * Anything else asked for here is dropped, so no app can end up on a connection it does not have.
+     */
+    private fun checked(policy: AppPolicy): AppPolicy =
+        if (policy.connection.isNotBlank() && connectionFor(policy.pkg)?.id != policy.connection) policy.copy(connection = "") else policy
+
+    fun addApp(asked: AppPolicy) {
+        val policy = checked(asked)
         if (AppRules.risk(policy.pkg) == AppRisk.BLOCKED || policies.any { it.pkg == policy.pkg }) return
         guarded("Allow ${policy.label}") { save(policies + policy) }
     }
 
-    fun updatePolicy(policy: AppPolicy) {
+    fun updatePolicy(asked: AppPolicy) {
+        val policy = checked(asked)
         val old = policies.firstOrNull { it.pkg == policy.pkg } ?: return
-        val apply = { save(policies.map { if (it.pkg == policy.pkg) policy else it }) }
+        val apply = {
+            save(policies.map { if (it.pkg == policy.pkg) policy else it })
+            // Switching an app back to "screen only" may leave a permission with nothing using it.
+            if (policy.connection.isBlank() && old.connection.isNotBlank()) handBackPermissions()
+        }
         if (policy.loosens(old)) guarded("Give the assistant more room in ${policy.label}", apply) else apply()
     }
 
-    fun removeApp(pkg: String) = save(policies.filterNot { it.pkg == pkg })
+    fun removeApp(pkg: String) {
+        save(policies.filterNot { it.pkg == pkg })
+        handBackPermissions()
+    }
+
+    /**
+     * Gives phone permissions back once nothing needs them: the calendar when no allowed app uses
+     * the calendar shortcut, the contacts when no shortcut and no calling needs them. Android
+     * applies this the next time the app is closed (Android 13 and later).
+     */
+    private fun handBackPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val inUse = policies.map { it.connection }.toSet()
+        val spare = buildList {
+            if (Catalog.CALENDAR.id !in inUse) {
+                add(Manifest.permission.READ_CALENDAR)
+                add(Manifest.permission.WRITE_CALENDAR)
+            }
+            val needsContacts = allowCalls || inUse.any { it in setOf(Catalog.CONTACTS.id, Catalog.MESSAGES.id, Catalog.WHATSAPP.id) }
+            if (!needsContacts) add(Manifest.permission.READ_CONTACTS)
+        }
+        val app = getApplication<Application>()
+        val held = spare.filter { app.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        if (held.isNotEmpty()) runCatching { app.revokeSelfPermissionsOnKill(held) }
+    }
 
     private fun save(list: List<AppPolicy>) {
         policies = list
@@ -589,7 +655,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         service.value?.stopAll()
     }
 
-    fun clearHistory() = ActivityLog.clear()
+    /** The record of what Kindly did is evidence, so wiping it needs the owner. */
+    fun clearHistory() = guarded("Clear the activity history") { ActivityLog.clear() }
+
+    // ---- Storage ----
+
+    /** One downloaded model: what it is, how much room it takes, and whether it is the one in use. */
+    class Stored(val title: String, val bytes: Long, val inUse: Boolean, val remove: () -> Unit)
+
+    private var storageTick by mutableStateOf(0)
+
+    /** The speech and voice models on this phone. Models in use cannot be removed from under the feature using them. */
+    fun stored(): List<Stored> {
+        storageTick // read, so the list is worked out again after a removal or a download
+        val app = getApplication<Application>()
+        val voice = VoiceGuard.sizeOnDisk(app).takeIf { it > 1_000_000 }?.let { bytes ->
+            Stored("Voice check model", bytes, inUse = voiceEnrolled) {
+                VoiceGuard.deleteModel(app)
+                storageTick++
+            }
+        }
+        return listOfNotNull(voice)
+    }
 
     private companion object {
         /** After one successful check, further changes in the next two minutes do not ask again. */

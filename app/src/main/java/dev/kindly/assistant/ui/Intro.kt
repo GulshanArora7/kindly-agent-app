@@ -1,5 +1,12 @@
 package dev.kindly.assistant.ui
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.material.icons.filled.Star
+import dev.kindly.assistant.device.BubbleMode
+import dev.kindly.assistant.device.OrbPainter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,14 +42,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.kindly.assistant.R
 
 private class IntroPage(val icon: ImageVector?, val eyebrow: String, val title: String, val body: String)
 
@@ -51,7 +55,7 @@ private val Pages = listOf(
         icon = null,
         eyebrow = "Welcome to Kindly",
         title = "Say it.\nIt gets done.",
-        body = "Kindly works your phone for you. Ask out loud and it opens the app, taps, scrolls and types.",
+        body = "Kindly works your phone for you. Say \"Kindly\" or tap the orb, ask out loud, and it opens the app, taps, scrolls and types.",
     ),
     IntroPage(
         icon = Icons.Filled.Lock,
@@ -63,7 +67,19 @@ private val Pages = listOf(
         icon = Icons.Filled.CheckCircle,
         eyebrow = "You stay in charge",
         title = "It asks before\nanything big.",
-        body = "Sending, paying and deleting wait for your OK. It starts in dry run, where it only tells you what it would do.",
+        body = "Sending, paying, deleting and calling wait for your OK. It starts in dry run, where it only tells you what it would do.",
+    ),
+    IntroPage(
+        icon = Icons.Filled.Star,
+        eyebrow = "Quick where it can be",
+        title = "Shortcuts for\neveryday things.",
+        body = "For your calendar, clock, maps, music, messages and more, Kindly can skip the tapping: an event added, an alarm set, a chat opened with the message written. You switch this on app by app.",
+    ),
+    IntroPage(
+        icon = Icons.Filled.Lock,
+        eyebrow = "Private by design",
+        title = "What it hides\nbefore sending.",
+        body = "Card numbers, codes, bank and ID numbers, passwords and keys are masked on your phone before anything goes to the AI model. Giving Kindly more room always needs your fingerprint or PIN.",
     ),
     IntroPage(
         icon = Icons.Filled.Person,
@@ -85,7 +101,7 @@ fun Intro(onDone: (String) -> Unit) {
         Backdrop()
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp, vertical = 16.dp)) {
             Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Kindly", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Color.White, modifier = Modifier.weight(1f))
+                Text("Kindly", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Chalk, modifier = Modifier.weight(1f))
                 if (!last) TextButton(onClick = { onDone("") }) { Text("Skip", color = Mist) }
             }
 
@@ -94,7 +110,7 @@ fun Intro(onDone: (String) -> Unit) {
             Text(page.eyebrow, style = MaterialTheme.typography.labelLarge, color = Ember, fontWeight = FontWeight.SemiBold)
             Text(
                 page.title,
-                color = Color.White,
+                color = Chalk,
                 fontSize = 44.sp,
                 lineHeight = 48.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -119,7 +135,7 @@ fun Intro(onDone: (String) -> Unit) {
                             .height(6.dp)
                             .width(if (i == index) 26.dp else 6.dp)
                             .clip(CircleShape)
-                            .background(if (i == index) Ember else Color.White.copy(alpha = 0.22f))
+                            .background(if (i == index) Ember else Veil(0.22f))
                     )
                 }
             }
@@ -129,14 +145,14 @@ fun Intro(onDone: (String) -> Unit) {
                     .fillMaxWidth()
                     .height(62.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(Ember)
+                    .background(Brand)
                     .clickable { if (last) onDone(name) else index++ }
                     .padding(horizontal = 24.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     if (last) "Get started" else "Continue",
-                    color = Color.White,
+                    color = androidx.compose.ui.graphics.Color.White,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
@@ -145,7 +161,7 @@ fun Intro(onDone: (String) -> Unit) {
                     Icon(
                         Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = null,
-                        tint = Color.White.copy(alpha = alpha),
+                        tint = androidx.compose.ui.graphics.Color.White.copy(alpha = alpha),
                         modifier = Modifier.width(13.dp).size(22.dp),
                     )
                 }
@@ -155,22 +171,21 @@ fun Intro(onDone: (String) -> Unit) {
     }
 }
 
-/** A still version of the orb with the page's symbol in it. */
+/** The orb itself on the first page; on the others, the page's symbol on the orb's warm sweep. */
 @Composable
 private fun Emblem(icon: ImageVector?) {
-    Box(Modifier.size(220.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.05f)), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(168.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.07f)), contentAlignment = Alignment.Center) {
-            Box(
-                Modifier
-                    .size(116.dp)
-                    .clip(CircleShape)
-                    .background(Brush.linearGradient(listOf(Color(0xFFA5F3FC), Color(0xFF8B5CF6), Color(0xFF3B1D8F)))),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (icon != null) {
+    Box(Modifier.size(220.dp).clip(CircleShape).background(Veil(0.05f)), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(168.dp).clip(CircleShape).background(Veil(0.07f)), contentAlignment = Alignment.Center) {
+            if (icon == null) {
+                val painter = remember { OrbPainter() }
+                val look = Shown
+                Canvas(Modifier.size(160.dp)) {
+                    look.hashCode() // redraw when the look changes
+                    drawIntoCanvas { painter.draw(it.nativeCanvas, center.x, center.y, size.minDimension / 2, BubbleMode.MESSAGE, 0.18f, 0f, density) }
+                }
+            } else {
+                Box(Modifier.size(116.dp).clip(CircleShape).background(Brand), contentAlignment = Alignment.Center) {
                     Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(48.dp))
-                } else {
-                    Icon(painterResource(R.drawable.ic_mark), contentDescription = null, tint = Color.White, modifier = Modifier.size(56.dp))
                 }
             }
         }

@@ -31,6 +31,16 @@ object VoiceGuard {
 
     fun isModelReady(context: Context): Boolean = file(context).length() > 1_000_000
 
+    fun sizeOnDisk(context: Context): Long = file(context).length()
+
+    /** Removes the downloaded voice model. Setting up "only my voice" again downloads it again. */
+    @Synchronized
+    fun deleteModel(context: Context) {
+        runCatching { model?.close() }
+        model = null
+        file(context).delete()
+    }
+
     /** Downloads the model once and checks it is exactly the published file. Blocking. */
     fun download(context: Context, onProgress: (Int) -> Unit) {
         val target = file(context)

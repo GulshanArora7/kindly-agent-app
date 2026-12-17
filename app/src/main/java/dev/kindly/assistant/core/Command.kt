@@ -34,6 +34,8 @@ sealed interface Command {
     data class Note(val text: String) : Command
     /** Place an ordinary phone call to a contact, by name or by number. Always asks first. */
     data class Call(val who: String) : Command
+    /** Use a connection: ask the phone directly instead of working through a screen. */
+    data class Use(val connection: String, val action: String, val args: Map<String, String> = emptyMap()) : Command
     data class AskUser(val question: String) : Command
     data class Done(val summary: String) : Command
 
@@ -60,6 +62,12 @@ sealed interface Command {
             is Lookup -> "look up \"$what\" in your profile"
             is Note -> "note \"${text.take(70)}\""
             is Call -> "call $who"
+            is Use -> {
+                val known = Catalog.find(connection)
+                val what = known?.action(action)?.does ?: action
+                val detail = listOf("title", "time", "minutes", "start", "from", "label").mapNotNull { args[it]?.takeIf { v -> v.isNotBlank() } }.take(2).joinToString(", ")
+                "${known?.label ?: connection}: $what" + if (detail.isBlank()) "" else " ($detail)"
+            }
             is AskUser -> "ask you a question"
             is Done -> "finish"
         }
@@ -112,6 +120,13 @@ object CommandParser {
                 Command.Remember(json.string("label")?.trim()?.lowercase()?.takeIf { l -> l.isNotEmpty() } ?: "note", it)
             }
             "lookup" -> text?.trim()?.takeIf { it.isNotEmpty() }?.let { Command.Lookup(it) }
+            "use" -> {
+                val connection = json.string("connection")?.trim().orEmpty()
+                val action = json.string("do")?.trim().orEmpty()
+                val given = json.optJSONObject("args")
+                val args = given?.keys()?.asSequence()?.associateWith { given.optString(it) }.orEmpty()
+                if (connection.isEmpty() || action.isEmpty()) null else Command.Use(connection, action, args)
+            }
             "ask_user" -> Command.AskUser(say?.takeIf { it.isNotBlank() } ?: "What should I do next?")
             "done" -> Command.Done(say?.takeIf { it.isNotBlank() } ?: "Done.")
             else -> null

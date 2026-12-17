@@ -258,14 +258,50 @@ class SpeechGateStartTest {
     }
 }
 
+/** Phones record at very different loudness. The same words must be heard on a quiet microphone. */
+class QuietMicrophoneTest {
+    private fun frame(level: Int) = ShortArray(320) { if (it % 2 == 0) level.toShort() else (-level).toShort() }
+
+    @Test
+    fun `a normal voice on a phone that records quietly is heard, for a request and for an answer`() {
+        for (gate in listOf(SpeechGate(), SpeechGate.forAnswer())) {
+            repeat(20) { gate.feed(frame(15)) }   // a silent room on a low-gain microphone
+            repeat(25) { gate.feed(frame(260)) }  // speech, a sixth as loud as on another phone
+            assertEquals(SpeechGate.State.SPEAKING, gate.state)
+            repeat(60) { gate.feed(frame(15)) }
+            assertEquals(SpeechGate.State.FINISHED, gate.state)
+        }
+    }
+
+    @Test
+    fun `soft syllables in the middle of a sentence do not end the recording`() {
+        val gate = SpeechGate()
+        repeat(20) { gate.feed(frame(20)) }
+        repeat(20) { gate.feed(frame(900)) }   // "call my"
+        repeat(30) { gate.feed(frame(90)) }    // a soft stretch, 0.6 s
+        repeat(20) { gate.feed(frame(900)) }   // "wife on WhatsApp"
+        assertEquals(SpeechGate.State.SPEAKING, gate.state)
+        assertTrue(gate.lastSpeechMillis > 1500)
+    }
+
+    @Test
+    fun `a single click is not speech`() {
+        val gate = SpeechGate()
+        repeat(20) { gate.feed(frame(20)) }
+        gate.feed(frame(5000))
+        repeat(20) { gate.feed(frame(20)) }
+        assertEquals(SpeechGate.State.WAITING, gate.state)
+    }
+}
+
 class AnswerGateTest {
     private fun frame(level: Int) = ShortArray(320) { if (it % 2 == 0) level.toShort() else (-level).toShort() }
 
     @Test
-    fun `a quiet voice across the room does not start an answer, a close one does`() {
+    fun `a sound barely above the room does not start an answer, a voice does`() {
         val far = SpeechGate.forAnswer()
         repeat(20) { far.feed(frame(40)) }
-        repeat(30) { far.feed(frame(600)) }
+        repeat(30) { far.feed(frame(100)) }
         assertEquals(SpeechGate.State.WAITING, far.state)
 
         val near = SpeechGate.forAnswer()

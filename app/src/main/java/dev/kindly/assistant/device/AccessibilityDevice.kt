@@ -59,6 +59,31 @@ class AccessibilityDevice(
 
     fun frontPackage(): String? = frontRoot()?.packageName?.toString()
 
+    /**
+     * Phones with "dual apps" ask which copy to open. That question lists the same app name
+     * twice. When it is on screen, the entry named exactly [label] is tapped (the first one, which
+     * is the original). Nothing is tapped unless the name really appears at least twice.
+     */
+    override suspend fun chooseCopy(label: String): Boolean {
+        val root = frontRoot() ?: return false
+        if (root.packageName?.toString() == service.packageName) return false
+        val wanted = label.trim()
+        val named = ArrayList<AccessibilityNodeInfo>()
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 30 || named.size > 8) return
+            val text = node.text?.toString()?.trim().orEmpty()
+            if (text.isNotEmpty() && (text.equals(wanted, ignoreCase = true) || text.startsWith("$wanted ", ignoreCase = true) || text.startsWith("$wanted(", ignoreCase = true))) named += node
+            for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, depth + 1) }
+        }
+        walk(root, 0)
+        if (named.size < 2) return false
+        val pick = named.firstOrNull { it.text.toString().trim().equals(wanted, ignoreCase = true) } ?: named.first()
+        // The name itself is rarely the tappable part; its row is.
+        var target: AccessibilityNodeInfo? = pick
+        while (target != null && !target.isClickable) target = target.parent
+        return (target ?: pick).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
     override fun observe(): Screen {
         val root = frontRoot()
         val elements = ArrayList<UiElement>()
@@ -194,7 +219,7 @@ class AccessibilityDevice(
             Command.Back -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
             Command.Home -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             Command.Wait -> { delay(1500); true }
-            is Command.AskUser, is Command.Done, is Command.Remember, is Command.Lookup, is Command.Note, is Command.Call -> true
+            is Command.AskUser, is Command.Done, is Command.Remember, is Command.Lookup, is Command.Note, is Command.Call, is Command.Use -> true
         }
         return when (ok) {
             true -> "ok"

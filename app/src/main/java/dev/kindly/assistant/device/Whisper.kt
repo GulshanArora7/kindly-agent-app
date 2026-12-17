@@ -14,14 +14,20 @@ import java.net.URL
 
 /** Which engine turns speech into text. */
 enum class SttEngine(val label: String, val detail: String) {
-    PHONE("Phone's speech service", "Whatever your phone uses for voice typing. No setup."),
-    ON_DEVICE("On this phone only", "Android's offline recogniser. Your voice does not leave the phone. Not on every phone."),
-    LOCAL("Whisper on this phone", "Whisper running on the phone itself. No account, no cost, and your voice never leaves it. Needs a one-time download and is a little slower."),
-    WHISPER("Whisper through a service", "Best accuracy. Kindly records your voice and sends the clip to a transcription service you choose, such as OpenAI or Groq."),
+    PHONE("Phone's speech service", "Recommended. What your phone uses for voice typing."),
+    ON_DEVICE("On this phone only", "The phone's offline recogniser. Not on every phone."),
+    WHISPER("Whisper through a service", "Most accurate. Needs a key; your voice is sent to that service."),
     ;
 
     /** True for the engines where Kindly records the audio itself, which the voice check needs. */
-    val recordsItself: Boolean get() = this == LOCAL || this == WHISPER
+    val recordsItself: Boolean get() = this == WHISPER
+
+    /**
+     * True when "Only respond to my voice" can work with this engine. Whisper through a service
+     * always can. The phone's own recogniser can from Android 13, where Kindly may make the
+     * recording itself, check the voice, and only then hand the recording over to be recognised.
+     */
+    val canCheckVoice: Boolean get() = recordsItself || android.os.Build.VERSION.SDK_INT >= 33
 }
 
 data class SttConfig(
@@ -31,9 +37,6 @@ data class SttConfig(
     val key: String,
     /** A language code such as "hi" or "en", or blank to let the engine detect it. */
     val language: String,
-    val localSize: WhisperSize = WhisperSize.BASE,
-    /** Names the owner is likely to say (their apps and people). Used on the phone only, to spell them right. */
-    val hints: List<String> = emptyList(),
 )
 
 /** Records one spoken phrase, stopping by itself when the speaker goes quiet. Blocking: call off the main thread. */
@@ -56,7 +59,7 @@ object SpeechCapture {
     /** Returns the spoken phrase, or null when nobody spoke. [keepGoing] is checked so a cancel stops the microphone. */
     @SuppressLint("MissingPermission")
     /** With [answer] set, only a short reply spoken close to the phone is returned; anything else is treated as nothing heard. */
-    fun record(answer: Boolean = false, keepGoing: () -> Boolean): Clip? {
+    fun record(answer: Boolean = false, near: Boolean = false, keepGoing: () -> Boolean): Clip? {
         val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         if (minimum <= 0) throw UserFacingException("The microphone could not be opened.")
         val recorder = AudioRecord(
@@ -67,7 +70,7 @@ object SpeechCapture {
             recorder.release()
             throw UserFacingException("The microphone could not be opened.")
         }
-        val gate = if (answer) SpeechGate.forAnswer() else SpeechGate()
+        val gate = if (answer) SpeechGate.forAnswer() else if (near) SpeechGate.forFollowUp() else SpeechGate()
         var audio = ShortArray(SAMPLE_RATE * 8)
         var filled = 0
         val frame = ShortArray(FRAME_SAMPLES)

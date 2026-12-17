@@ -19,12 +19,12 @@ import dev.kindly.assistant.core.Routine
 import dev.kindly.assistant.core.RunConfig
 import dev.kindly.assistant.core.UserChannel
 import dev.kindly.assistant.core.YesNo
+import dev.kindly.assistant.device.connections.PhoneConnections
 import dev.kindly.assistant.data.ActivityLog
 import dev.kindly.assistant.data.Settings
 import dev.kindly.assistant.llm.LlmFactory
 import dev.kindly.assistant.llm.ModelPlanner
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.async
@@ -53,6 +53,10 @@ class AssistantService : AccessibilityService(), UserChannel {
     private var clearStatus: Job? = null
     private var followUp: Job? = null
     private lateinit var wake: WakeListener
+    private lateinit var stopWord: StopListener
+
+    /** A spoken "stop" is listened for during a task only where the owner already chose hands-free. */
+    private fun canSayStop() = settings.wakeWord && voice.hasMicPermission()
 
     /** Routines that came due while the phone was locked or Kindly was busy, with when they came due. */
     private val waiting = ArrayDeque<Pair<Routine, Long>>()
@@ -63,11 +67,6 @@ class AssistantService : AccessibilityService(), UserChannel {
 
     private fun screenOn(): Boolean = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
 
-    /** Loads the on-phone speech model in the background when it will be needed, so the first request is quick. */
-    fun warmSpeech() {
-        if (settings.sttEngine != SttEngine.LOCAL) return
-        scope.launch(Dispatchers.IO) { WhisperModels.warm(this@AssistantService, settings.sttLocalSize) }
-    }
 
     /** What hands-free last heard, for the Settings page. */
     val handsFreeStatus: StateFlow<String> get() = wake.status
@@ -76,6 +75,7 @@ class AssistantService : AccessibilityService(), UserChannel {
     fun refreshWake() {
         if (!::wake.isInitialized) return
         if (settings.wakeWord) wake.start() else wake.stop()
+        if (::stopWord.isInitialized) { if (settings.wakeWord) stopWord.start() else stopWord.stop() }
     }
 
     /** A routine has come due. It starts now if it can; otherwise it waits for the phone to be unlocked and idle. */
@@ -108,6 +108,9 @@ class AssistantService : AccessibilityService(), UserChannel {
     }
 
     private var lastFinishedAt = 0L
+
+    /** How many requests in a row came from listening after a task, with nobody calling Kindly in between. */
+    private var followUps = 0
     private val heard = MutableStateFlow<String?>(null)
 
     /** What the assistant is doing right now. */
@@ -119,15 +122,19 @@ class AssistantService : AccessibilityService(), UserChannel {
     override fun onServiceConnected() {
         super.onServiceConnected()
         settings = Settings(this)
+        // The orb over other apps wears the colours the owner chose.
+        Look.current = settings.look
         ActivityLog.init(this)
         voice = VoiceIO(this, stt = { settings.sttConfig() }, lock = { settings.voiceLockConfig() })
-        overlay = Overlay(this, onTalk = ::talk, onStop = ::stopAll, showButton = { settings.floatingButton })
+        overlay = Overlay(this, onTalk = ::talk, onStop = ::stopAll, showButton = { settings.floatingButton }, canSayStop = ::canSayStop)
         device = AccessibilityDevice(this) { settings.policies() }
         loop = AgentLoop(
             scope = scope,
             device = device,
             user = this,
-            config = { RunConfig(settings.policies(), settings.dryRun, settings.allowCalls) },
+            config = { RunConfig(settings.policies(), settings.dryRun, settings.allowCalls, strictPrivacy = settings.strictPrivacy) },
+            connections = PhoneConnections(this) { device.contacts(it) },
+            clock = { PhoneConnections.now() },
             plannerFactory = { ModelPlanner(LlmFactory.create(settings)) },
             listener = ActivityLog,
             meter = Meter { settings.takeModelCall() },
@@ -138,10 +145,24 @@ class AssistantService : AccessibilityService(), UserChannel {
         )
         overlay.show()
         scope.launch { loop.state.collect { render(it) } }
+        stopWord = StopListener(
+            context = this, scope = scope,
+            // Never while Kindly is talking or waiting for a spoken answer: it would hear itself, or take the microphone.
+            mayListen = {
+                canSayStop() && loop.isRunning && !MicUse.reserved && !voice.isListening && !voice.isSpeaking &&
+                    loop.state.value !is AgentState.AwaitingConfirmation && !device.inCall() && !device.isLocked()
+            },
+            onStop = {
+                if (loop.isRunning) {
+                    stopAll()
+                    flash("Stopped, because you said stop.")
+                }
+            },
+        )
         wake = WakeListener(
             context = this, scope = scope,
             mayListen = {
-                settings.wakeWord && voice.hasMicPermission() && !loop.isRunning && !voice.isListening && !voice.isSpeaking &&
+                settings.wakeWord && !MicUse.reserved && voice.hasMicPermission() && !loop.isRunning && !voice.isListening && !voice.isSpeaking &&
                     followUp?.isActive != true && startingRoutine?.isActive != true && !device.isLocked() && !device.inCall() && screenOn()
             },
             stt = { settings.sttConfig() }, lock = { settings.voiceLockConfig() },
@@ -165,12 +186,12 @@ class AssistantService : AccessibilityService(), UserChannel {
             onDropped = { reason ->
                 if (!voice.isListening && !loop.isRunning) {
                     heard.value = null
-                    if (reason.isBlank()) overlay.render(BubbleMode.IDLE, null) else flash(reason)
+                    // Never vanish without a word: say that it was not caught, so it is clear to try again.
+                    flash(reason.ifBlank { "I didn't catch that. Please say it again." })
                 }
             },
         )
         refreshWake()
-        warmSpeech()
         registerReceiver(unlocked, IntentFilter(Intent.ACTION_USER_PRESENT))
         RoutineScheduler.sync(this)
         connected.value = this
@@ -191,6 +212,7 @@ class AssistantService : AccessibilityService(), UserChannel {
     override fun onDestroy() {
         connected.value = null
         if (::wake.isInitialized) wake.stop()
+        if (::stopWord.isInitialized) stopWord.stop()
         runCatching { unregisterReceiver(unlocked) }
         if (::loop.isInitialized) {
             loop.stop()
@@ -209,6 +231,7 @@ class AssistantService : AccessibilityService(), UserChannel {
     /** Starts a typed request, from the app's own screen. */
     fun submit(text: String) {
         followUp?.cancel()
+        followUps = 0
         voice.stopSpeaking()
         loop.submit(text, continuing = inConversation())
     }
@@ -225,6 +248,12 @@ class AssistantService : AccessibilityService(), UserChannel {
         followUp?.cancel()
         // During a call Kindly stays out of the way until the button is pressed again.
         if (!settings.conversation || !voice.hasMicPermission() || device.inCall()) return
+        // Kindly listens on after a task only so many times in a row. After that it goes quiet until
+        // it is called again, so sound in the room cannot keep it working by itself.
+        if (followUps >= MAX_FOLLOW_UPS) {
+            followUps = 0
+            return
+        }
         followUp = scope.launch {
             // Let the reply finish being read out first, or the microphone would hear Kindly itself.
             voice.awaitQuiet()
@@ -232,11 +261,18 @@ class AssistantService : AccessibilityService(), UserChannel {
             clearStatus?.cancel()
             heard.value = ""
             overlay.render(BubbleMode.LISTENING, "Anything else? Say it, or stay quiet to finish.")
-            val said = voice.listenOnce()
+            // Only a voice close to the phone counts here, and the wait is short.
+            val said = voice.listenOnce(near = true)
             heard.value = null
             when {
-                said.isNullOrBlank() || DONE_WORDS.containsMatchIn(said) -> overlay.render(BubbleMode.IDLE, null)
-                else -> loop.submit(said, continuing = true)
+                said.isNullOrBlank() || DONE_WORDS.containsMatchIn(said) -> {
+                    followUps = 0
+                    overlay.render(BubbleMode.IDLE, null)
+                }
+                else -> {
+                    followUps++
+                    loop.submit(said, continuing = true)
+                }
             }
         }
     }
@@ -263,6 +299,7 @@ class AssistantService : AccessibilityService(), UserChannel {
     fun talk() {
         if (loop.isRunning) return
         followUp?.cancel()
+        followUps = 0
         if (voice.isListening) {
             voice.cancelListening()
             heard.value = null
@@ -326,7 +363,7 @@ class AssistantService : AccessibilityService(), UserChannel {
     override suspend fun confirm(question: String): Boolean = coroutineScope {
         val byVoice = settings.voiceConfirm && voice.hasMicPermission()
         if (settings.speakReplies) voice.speak(question)
-        val tapped = async { overlay.confirm(question, byVoice) }
+        val tapped = async { overlay.confirm(question, byVoice, longYes = settings.voiceLockConfig() != null) }
         val spoken = if (byVoice) async { hearYesNo(question) } else null
         val answer = select<Boolean> {
             tapped.onAwait { it }
@@ -346,8 +383,14 @@ class AssistantService : AccessibilityService(), UserChannel {
         while (true) {
             val heard = voice.listenForAnswer()
             val said = heard?.words.orEmpty()
+            if (heard?.voiceMismatch == true) {
+                overlay.showHeard(said, mismatch = true)
+                delay(400)
+                continue
+            }
             when (YesNo.parse(said)) {
-                false -> return false // anyone may say no
+                // A no is taken from anyone but a voice that is clearly somebody else's (those never get this far).
+                false -> return false
                 true -> if (heard?.ownerConfirmed == true) return true else overlay.showHeard(said, needLonger = true)
                 null -> overlay.showHeard(said)
             }
@@ -364,6 +407,7 @@ class AssistantService : AccessibilityService(), UserChannel {
 
     companion object {
         private const val CONVERSATION_WINDOW_MS = 2 * 60 * 1000L
+        private const val MAX_FOLLOW_UPS = 2
         private const val ROUTINE_PATIENCE_MS = 2 * 60 * 60 * 1000L
         private const val ROUTINE_ASK_MS = 2 * 60 * 1000L
         private val DONE_WORDS = Regex(

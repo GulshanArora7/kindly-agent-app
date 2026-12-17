@@ -64,17 +64,14 @@ class VoiceIO(
         listen(onPartial, onResult, onFailure, answer = null)
 
     /** A yes-or-no answer that was heard, and whether the voice could be confirmed as the owner's. */
-    class Answer(val words: String, val ownerConfirmed: Boolean)
+    class Answer(val words: String, val ownerConfirmed: Boolean, val voiceMismatch: Boolean = false)
 
-    private fun listen(onPartial: (String) -> Unit, onResult: (String) -> Unit, onFailure: (String) -> Unit, answer: ((Answer) -> Unit)?) {
+    private fun listen(
+        onPartial: (String) -> Unit, onResult: (String) -> Unit, onFailure: (String) -> Unit, answer: ((Answer) -> Unit)?, near: Boolean = false,
+    ) {
         val config = stt()
         if (config.engine.recordsItself) {
-            listenWithWhisper(config, onPartial, onResult, onFailure, answer)
-            return
-        }
-        if (lock() != null && answer == null) {
-            // Checking whose voice it is needs the audio itself, which only Kindly's own recording provides.
-            onFailure("\"Only my voice\" needs one of the Whisper speech engines. Choose one in Settings.")
+            listenWithWhisper(config, onPartial, onResult, onFailure, answer, near)
             return
         }
         val offline = config.engine == SttEngine.ON_DEVICE
@@ -85,6 +82,18 @@ class VoiceIO(
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             onFailure("This phone has no speech recognition service set up.")
             return
+        }
+        if (lock() != null) {
+            // Checking whose voice it is needs the sound itself. From Android 13 Kindly can record it,
+            // check it, and then hand that same recording to the phone's recogniser.
+            if (Build.VERSION.SDK_INT >= 33) {
+                listenCheckedWithPhone(config, offline, onPartial, onResult, onFailure, answer, near)
+                return
+            }
+            if (answer == null) {
+                onFailure("On this Android version, \"Only my voice\" needs Whisper through a service. Choose it in Settings.")
+                return
+            }
         }
         stopSpeaking()
         cancelListening()
@@ -140,13 +149,129 @@ class VoiceIO(
     }
 
     /**
+     * The phone's recogniser with the voice check on. Kindly records the phrase itself and compares
+     * the voice with the owner's. Only a recording that passes is handed to the phone's recogniser,
+     * so the words that come back are the words of the voice that was checked, and nothing else.
+     */
+    @androidx.annotation.RequiresApi(33)
+    private fun listenCheckedWithPhone(
+        config: SttConfig, offline: Boolean, onPartial: (String) -> Unit, onResult: (String) -> Unit, onFailure: (String) -> Unit,
+        answer: ((Answer) -> Unit)?, near: Boolean,
+    ) {
+        stopSpeaking()
+        cancelListening()
+        isListening = true
+        cue(start = true)
+        whisperJob = scope.launch {
+            fun fail(message: String) {
+                isListening = false
+                cue(start = false)
+                onFailure(message)
+            }
+            val clip = withContext(Dispatchers.IO) { runCatching { SpeechCapture.record(answer = answer != null, near = near, keepGoing = { isActive }) }.getOrNull() }
+            if (clip == null) return@launch fail("I didn't catch that.")
+            val voiceLock = lock()
+            val judged = if (voiceLock == null) VoiceGuard.Verdict.OWNER to 1f else withContext(Dispatchers.IO) { VoiceGuard.judge(context, clip.pcm, voiceLock) }
+            val check = if (voiceLock == null) "" else ", voice match ${"%.2f".format(judged.second)} (needs ${"%.2f".format(voiceLock.threshold)}): ${judged.first.name.lowercase().replace('_', ' ')}"
+            val what = if (answer != null) "an answer" else "a request"
+            when (judged.first) {
+                VoiceGuard.Verdict.NOT_READY -> {
+                    LastHeard.keep(clip.pcm, "(not recognised)", what + check)
+                    return@launch fail("The voice check is on but isn't set up. Open Kindly's settings and record your voice again.")
+                }
+                VoiceGuard.Verdict.STRANGER -> {
+                    LastHeard.keep(clip.pcm, "(not recognised: the voice did not match)", what + check)
+                    if (answer == null) return@launch fail("That didn't sound like my owner, so I ignored it.")
+                    isListening = false
+                    answer(Answer("", ownerConfirmed = false, voiceMismatch = true))
+                    return@launch
+                }
+                VoiceGuard.Verdict.TOO_SHORT -> if (answer == null) {
+                    LastHeard.keep(clip.pcm, "(not recognised: too short to check)", what + check)
+                    return@launch fail("That was too short to tell whose voice it was. Say a little more.")
+                }
+                VoiceGuard.Verdict.OWNER -> Unit
+            }
+            val confirmed = judged.first == VoiceGuard.Verdict.OWNER
+            cue(start = false)
+            if (answer == null) onPartial("Working out what you said…")
+
+            val speech = if (offline) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
+            recognizer = speech
+            var done = false
+            fun finish(words: String?, problem: String?) {
+                if (done) return
+                done = true
+                isListening = false
+                runCatching { speech.destroy() }
+                if (recognizer === speech) recognizer = null
+                LastHeard.keep(clip.pcm, words ?: "(not recognised)", what + check)
+                when {
+                    words.isNullOrBlank() -> onFailure(problem ?: "I didn't catch that.")
+                    answer != null -> answer(Answer(words, confirmed))
+                    else -> onResult(words)
+                }
+            }
+            speech.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onResults(results: Bundle?) = finish(best(results), null)
+                override fun onError(error: Int) = finish(
+                    null,
+                    when (error) {
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition needs a connection right now."
+                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I didn't catch that."
+                        else -> CANNOT_TAKE_RECORDING
+                    },
+                )
+            })
+            // The recording goes to the recogniser through a pipe: it reads what Kindly writes, and nothing from the microphone.
+            val pipe = runCatching { android.os.ParcelFileDescriptor.createPipe() }.getOrNull() ?: return@launch finish(null, CANNOT_TAKE_RECORDING)
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+            if (config.language.isNotBlank()) intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, config.language.trim())
+            runCatching { speech.startListening(intent) }.onFailure { return@launch finish(null, CANNOT_TAKE_RECORDING) }
+            runCatching { pipe[0].close() }
+            launch(Dispatchers.IO) {
+                runCatching {
+                    android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { out ->
+                        val bytes = ByteArray(clip.pcm.size * 2)
+                        for (i in clip.pcm.indices) {
+                            bytes[2 * i] = (clip.pcm[i].toInt() and 0xFF).toByte()
+                            bytes[2 * i + 1] = ((clip.pcm[i].toInt() shr 8) and 0xFF).toByte()
+                        }
+                        out.write(bytes)
+                        // A second of quiet, so the recogniser can tell the speaker has finished.
+                        out.write(ByteArray(16000 * 2))
+                    }
+                }
+            }
+            // A recogniser that ignores the recording would wait for ever.
+            delay(12_000)
+            finish(null, CANNOT_TAKE_RECORDING)
+        }
+    }
+
+    /**
      * Whisper: Kindly records the phrase itself, stops when the speaker goes quiet, then sends the
      * clip to the transcription service. There are no words to show until the whole phrase is in.
      */
     private fun listenWithWhisper(
         config: SttConfig, onPartial: (String) -> Unit, onResult: (String) -> Unit, onFailure: (String) -> Unit, answer: ((Answer) -> Unit)?,
+        near: Boolean = false,
     ) {
         var confirmed = true
+        var mismatch = false
         stopSpeaking()
         cancelListening()
         isListening = true
@@ -154,22 +279,29 @@ class VoiceIO(
         whisperJob = scope.launch {
             val outcome = withContext(Dispatchers.IO) {
                 try {
-                    val clip = SpeechCapture.record(answer = answer != null, keepGoing = { isActive })
+                    val clip = SpeechCapture.record(answer = answer != null, near = near, keepGoing = { isActive })
                     val voiceLock = lock()
-                    val whose = if (clip != null && voiceLock != null) VoiceGuard.judge(context, clip.pcm, voiceLock).first else VoiceGuard.Verdict.OWNER
+                    val judged = if (clip != null && voiceLock != null) VoiceGuard.judge(context, clip.pcm, voiceLock) else (VoiceGuard.Verdict.OWNER to 1f)
+                    val whose = judged.first
+                    // What the voice check made of it, for the Last recording card.
+                    val check = if (voiceLock == null) "" else ", voice match ${"%.2f".format(judged.second)} (needs ${"%.2f".format(voiceLock.threshold)}): ${whose.name.lowercase().replace('_', ' ')}"
+                    // Only a voice that was actually matched counts as the owner's. An answer too short to
+                    // compare is not treated as theirs: the question tells them to say a few more words.
                     confirmed = whose == VoiceGuard.Verdict.OWNER
                     if (clip == null) null to "I didn't catch that."
                     // A one-word answer is too short to tell voices apart. It is still heard, and the
                     // caller decides what an unconfirmed voice may do (it may say no, never yes).
                     // Clearly somebody else's voice: not an answer at all, whatever it said.
-                    else if (answer != null && whose == VoiceGuard.Verdict.STRANGER) null to "I didn't catch that."
+                    else if (answer != null && whose == VoiceGuard.Verdict.STRANGER) {
+                        // Said so on the question, so the owner is not left guessing why nothing happens.
+                        mismatch = true
+                        LastHeard.keep(clip.pcm, "(not transcribed)", "an answer$check")
+                        "" to null
+                    }
                     else if (answer != null) {
                         withContext(Dispatchers.Main) { cue(start = false) }
-                        val words = if (config.engine == SttEngine.LOCAL) {
-                            WhisperModels.transcribe(context, config.localSize, clip.pcm, config.language, YesNo.EXPECTED)
-                        } else {
-                            Transcriber.transcribe(clip.wav(), config, YesNo.EXPECTED)
-                        }
+                        val words = Transcriber.transcribe(clip.wav(), config, YesNo.EXPECTED)
+                        LastHeard.keep(clip.pcm, words, "an answer$check")
                         if (words.isBlank()) null to "I didn't catch that." else words to null
                     }
                     else if (whose == VoiceGuard.Verdict.STRANGER) null to "That didn't sound like my owner, so I ignored it."
@@ -180,11 +312,8 @@ class VoiceIO(
                             cue(start = false)
                             onPartial("Working out what you said…")
                         }
-                        val words = if (config.engine == SttEngine.LOCAL) {
-                            WhisperModels.transcribe(context, config.localSize, clip.pcm, config.language, config.hints)
-                        } else {
-                            Transcriber.transcribe(clip.wav(), config)
-                        }
+                        val words = Transcriber.transcribe(clip.wav(), config)
+                        LastHeard.keep(clip.pcm, words, "a request$check")
                         if (words.isBlank()) null to "I didn't catch that." else words to null
                     }
                 } catch (e: UserFacingException) {
@@ -197,7 +326,7 @@ class VoiceIO(
             }
             isListening = false
             val (words, problem) = outcome
-            if (words != null && answer != null) answer(Answer(words, confirmed)) else if (words != null) onResult(words) else {
+            if (words != null && answer != null) answer(Answer(words, confirmed, mismatch)) else if (words != null) onResult(words) else {
                 cue(start = false)
                 onFailure(problem ?: "I didn't catch that.")
             }
@@ -205,12 +334,14 @@ class VoiceIO(
     }
 
     /** Listens for one phrase and returns it, or null if nothing usable was heard. Cancelling stops the microphone. */
-    suspend fun listenOnce(): String? = suspendCancellableCoroutine { cont ->
+    suspend fun listenOnce(near: Boolean = false): String? = suspendCancellableCoroutine { cont ->
         cont.invokeOnCancellation { cancelListening() }
         listen(
             onPartial = {},
             onResult = { if (cont.isActive) cont.resume(it) },
             onFailure = { if (cont.isActive) cont.resume(null) },
+            answer = null,
+            near = near,
         )
     }
 
@@ -279,4 +410,9 @@ class VoiceIO(
 
     private fun best(bundle: Bundle?): String? =
         bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+
+
+    private companion object {
+        const val CANNOT_TAKE_RECORDING = "This phone's speech service did not accept Kindly's recording, so the voice check cannot be used with it. Choose Whisper through a service, or turn the voice check off."
+    }
 }

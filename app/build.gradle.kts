@@ -6,6 +6,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The built files carry the app's name and version (kindly-0.1.0-release.apk), not Gradle's
+// default "app-release.apk".
+val appVersion = "0.1.0"
+
+base {
+    archivesName.set("kindly-$appVersion")
+}
+
 android {
     namespace = "dev.kindly.assistant"
     compileSdk = 35
@@ -15,7 +23,7 @@ android {
         minSdk = 28
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = appVersion
         // The speaker model's engine ships native code per processor type; phones are arm64.
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -44,9 +52,11 @@ android {
 
     buildTypes {
         release {
-            // Not shrunk yet: shrinking needs keep-rules for the model runtime and has to be
-            // proven on phones first.
-            isMinifyEnabled = false
+            // Unused code and resources are stripped, which makes the app much smaller. The rules
+            // in proguard-rules.pro keep what is reached from native code.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
         }
     }
@@ -67,15 +77,13 @@ android {
                 it.systemProperty("roborazzi.test.record", "true")
                 // Optional: -PspeakerSamples=<folder with the model and sample recordings> runs the voice check.
                 it.systemProperty("kindly.speakerSamples", (project.findProperty("speakerSamples") ?: "").toString())
-                it.systemProperty("kindly.whisperFiles", (project.findProperty("whisperFiles") ?: "").toString())
-                it.systemProperty("kindly.whisperSize", (project.findProperty("whisperSize") ?: "tiny").toString())
                 it.systemProperty("kindly.wakeClips", (project.findProperty("wakeClips") ?: "").toString())
             }
         }
     }
     packaging {
         resources {
-            // The Anthropic SDK pulls in Jackson and OkHttp, which ship duplicate licence files.
+            // Libraries ship duplicate licence files; only one copy of each can be packed.
             excludes += setOf(
                 "META-INF/AL2.0",
                 "META-INF/LGPL2.1",
@@ -102,8 +110,6 @@ dependencies {
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Official Anthropic SDK (Kotlin uses the Java SDK). Other providers use plain HTTP.
-    implementation("com.anthropic:anthropic-java:3.16.0")
 
     // Runs the on-phone speaker-recognition model ("only respond to my voice").
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")

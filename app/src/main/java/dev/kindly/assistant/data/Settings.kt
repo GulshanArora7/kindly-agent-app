@@ -13,9 +13,9 @@ import dev.kindly.assistant.core.Routine
 import dev.kindly.assistant.core.Tone
 import dev.kindly.assistant.core.VoiceStrictness
 import dev.kindly.assistant.core.Voiceprint
+import dev.kindly.assistant.device.Look
 import dev.kindly.assistant.device.SttConfig
 import dev.kindly.assistant.device.VoiceLock
-import dev.kindly.assistant.device.WhisperSize
 import dev.kindly.assistant.device.SttEngine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,6 +60,11 @@ class Settings(context: Context) {
         set(value) = prefs.edit().putBoolean("dry_run", value).apply()
 
     /** Ask for the screen lock before any change that gives the assistant more room. */
+    /** Also hide phone numbers and email addresses from the model. */
+    var strictPrivacy: Boolean
+        get() = prefs.getBoolean("strict_privacy", false)
+        set(value) = prefs.edit().putBoolean("strict_privacy", value).apply()
+
     var protectSettings: Boolean
         get() = prefs.getBoolean("protect_settings", true)
         set(value) = prefs.edit().putBoolean("protect_settings", value).apply()
@@ -173,6 +178,25 @@ class Settings(context: Context) {
 
     // ---- Speech recognition ----
 
+    /**
+     * Whisper used to run on the phone as well. It misheard too much and was taken out. A phone
+     * that had it chosen moves to the phone's own speech service. Before Android 13 the voice check
+     * cannot work with that, so there the check is switched off and the owner is told once.
+     */
+    var voiceCheckDropped: Boolean
+        get() = prefs.getBoolean("voice_check_dropped", false)
+        set(value) = prefs.edit().putBoolean("voice_check_dropped", value).apply()
+
+    init {
+        if (prefs.getString("stt_engine", null) == "LOCAL") {
+            // From Android 13 the voice check works with the phone's recogniser, so it stays on there.
+            val keepsCheck = android.os.Build.VERSION.SDK_INT >= 33
+            val hadCheck = prefs.getBoolean("voice_lock", false)
+            prefs.edit().putString("stt_engine", SttEngine.PHONE.name)
+                .putBoolean("voice_lock", hadCheck && keepsCheck).putBoolean("voice_check_dropped", hadCheck && !keepsCheck).apply()
+        }
+    }
+
     var sttEngine: SttEngine
         get() = runCatching { SttEngine.valueOf(prefs.getString("stt_engine", null) ?: "") }.getOrDefault(SttEngine.PHONE)
         set(value) = prefs.edit().putString("stt_engine", value.name).apply()
@@ -198,22 +222,8 @@ class Settings(context: Context) {
             editor.apply()
         }
 
-    var sttLocalSize: WhisperSize
-        get() = runCatching { WhisperSize.valueOf(prefs.getString("stt_local_size", null) ?: "") }.getOrDefault(WhisperSize.BASE)
-        set(value) = prefs.edit().putString("stt_local_size", value.name).apply()
+    fun sttConfig() = SttConfig(sttEngine, sttBaseUrl, sttModel, sttKey, sttLanguage)
 
-    fun sttConfig() = SttConfig(sttEngine, sttBaseUrl, sttModel, sttKey, sttLanguage, sttLocalSize, speechHints())
-
-    /**
-     * Words the owner is likely to say: the assistant's name, their allowed apps and the people
-     * in their profile. Given to the on-phone speech model so it spells them right. Never sent anywhere.
-     */
-    fun speechHints(includeName: Boolean = true): List<String> {
-        val me = profile
-        val people = me.entries.filter { it.kind == EntryKind.PERSON }.map { it.value }
-        return ((if (includeName) listOf("Kindly") else emptyList()) + listOf("call", "open", "send") + policies().map { it.label } + people)
-            .map { it.trim() }.filter { it.isNotBlank() }.distinct().take(40)
-    }
 
     var speakReplies: Boolean
         get() = prefs.getBoolean("speak_replies", true)
@@ -292,6 +302,16 @@ class Settings(context: Context) {
         profile = current.copy(entries = kept + clean)
     }
 
+    /** How large the app is drawn: the name of a size. The phone's own size unless the owner chose otherwise. */
+    var displaySize: String
+        get() = prefs.getString("display_size", null) ?: "REGULAR"
+        set(value) = prefs.edit().putString("display_size", value).apply()
+
+    /** The colour theme the owner chose. */
+    var look: Look
+        get() = Look.named(prefs.getString("look", null))
+        set(value) = prefs.edit().putString("look", value.name).apply()
+
     fun policies(): List<AppPolicy> {
         val raw = prefs.getString("policies", null) ?: return emptyList()
         return runCatching {
@@ -307,6 +327,7 @@ class Settings(context: Context) {
                     blockSensitive = o.optBoolean("block", false),
                     confirmEveryStep = o.optBoolean("every", false),
                     canSee = o.optBoolean("see", false),
+                    connection = o.optString("connection", ""),
                 )
             }
         }.getOrDefault(emptyList())
@@ -325,6 +346,7 @@ class Settings(context: Context) {
                     .put("block", p.blockSensitive)
                     .put("every", p.confirmEveryStep)
                     .put("see", p.canSee)
+                    .put("connection", p.connection)
             )
         }
         prefs.edit().putString("policies", arr.toString()).apply()

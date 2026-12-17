@@ -22,12 +22,17 @@ data class AppPolicy(
     val confirmEveryStep: Boolean = false,
     /** true: a picture of this app's screen is sent with each step, for apps that show little readable text. */
     val canSee: Boolean = false,
+    /**
+     * Blank: the assistant works this app through its screen. Otherwise the id of the direct
+     * connection it uses instead (see [Catalog]), falling back to the screen for what that cannot do.
+     */
+    val connection: String = "",
 ) {
     /** Whether this policy permits anything that [old] did not. Loosening is what needs your screen lock. */
     fun loosens(old: AppPolicy): Boolean =
         (canRead && !old.canRead) || (canTap && !old.canTap) || (canType && !old.canType) ||
             (!blockSensitive && old.blockSensitive) || (!confirmEveryStep && old.confirmEveryStep) ||
-            (canSee && !old.canSee)
+            (canSee && !old.canSee) || (connection.isNotBlank() && connection != old.connection)
 }
 
 enum class AppRisk { NORMAL, HIGH, BLOCKED }

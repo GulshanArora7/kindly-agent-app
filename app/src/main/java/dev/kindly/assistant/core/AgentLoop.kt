@@ -30,6 +30,12 @@ interface Device {
     /** A small picture of the screen as it is now, or null when one cannot be taken. */
     suspend fun picture(): ByteArray? = null
 
+    /**
+     * Some phones keep two copies of an app and ask which to open. If that question is on screen,
+     * picks the copy named exactly [label] and returns true. It touches nothing else.
+     */
+    suspend fun chooseCopy(label: String): Boolean = false
+
     /** Places an ordinary phone call. */
     suspend fun placeCall(number: String): String = "failed: calling is not available"
 }
@@ -58,6 +64,10 @@ data class PlanRequest(
     val lookups: List<String> = emptyList(),
     /** How to speak to the owner. */
     val style: String = "",
+    /** The connections that are switched on, each with what it may do. */
+    val connections: List<String> = emptyList(),
+    /** The date and time on the phone, which a request such as "tomorrow at three" is worked out from. */
+    val now: String = "",
     /** A JPEG of the screen, only for apps where the owner has switched pictures on. */
     val picture: ByteArray? = null,
 )
@@ -94,7 +104,16 @@ interface RunListener {
     object None : RunListener
 }
 
-data class RunConfig(val policies: List<AppPolicy>, val dryRun: Boolean, val allowCalls: Boolean = false)
+data class RunConfig(
+    val policies: List<AppPolicy>,
+    val dryRun: Boolean,
+    val allowCalls: Boolean = false,
+    /** How far each connection may go, which follows from the allowed apps set to work through one. */
+    val connections: Map<String, Reach> = Reaches.from(policies),
+    val askAlways: Set<String> = Reaches.askAlways(policies),
+    /** Also hide phone numbers and email addresses from the model. */
+    val strictPrivacy: Boolean = false,
+)
 
 sealed interface AgentState {
     data object Idle : AgentState
@@ -120,6 +139,9 @@ class AgentLoop(
     private val listener: RunListener = RunListener.None,
     private val meter: Meter = Meter { true },
     private val profile: ProfileSource = ProfileSource.None,
+    private val connections: Connections = Connections.None,
+    /** The phone's date and time, in words a planner can work from. */
+    private val clock: () -> String = { "" },
     private val maxSteps: Int = 25,
     private val settleMillis: Long = 700,
 ) {
@@ -131,6 +153,10 @@ class AgentLoop(
     /** Set when the planner asked the user something, so the next thing they say is read as the answer. */
     private var pendingQuestion: String? = null
     private var callRefusals = 0
+    private var lastUse: Command.Use? = null
+    private var lastIdle: Command? = null
+    private var idleRepeats = 0
+    private var useRepeats = 0
 
     /** The last few requests and how they ended, for follow-ups. Kept in memory only. */
     private val recent = ArrayDeque<String>()
@@ -171,9 +197,13 @@ class AgentLoop(
         val cfg = config()
         listener.onStarted(text, cfg.dryRun)
         callRefusals = 0
+        lastUse = null
+        useRepeats = 0
+        lastIdle = null
+        idleRepeats = 0
         // A fresh instruction is not an answer: an unanswered question from before is dropped, not glued on.
         if (pendingQuestion != null && FreshStart.isNewRequest(text)) pendingQuestion = null
-        if (cfg.policies.isEmpty()) return finish("Add at least one allowed app in Kindly first.")
+        if (cfg.policies.isEmpty() && cfg.connections.values.none { it != Reach.OFF }) return finish("Add at least one allowed app in Kindly first.")
         if (device.isLocked()) return finish("Unlock your phone first, then ask again.")
         val history = mutableListOf<String>()
         // Apps whose screens the planner has been shown in this run. Typing into a different app asks first.
@@ -188,7 +218,7 @@ class AgentLoop(
         if (pendingQuestion == null) {
             InstantCommands.match(text, cfg.policies)?.let { command ->
                 val raw = device.observe()
-                when (val outcome = step(command, raw, Redactor.screen(raw), cfg, history, readApps)) {
+                when (val outcome = step(command, raw, Redactor.screen(raw, cfg.strictPrivacy), cfg, history, readApps)) {
                     Outcome.Continue -> finish("Done.")
                     is Outcome.Refused -> finish("I can't do that: ${outcome.reason}." + (outcome.advice?.let { " $it." } ?: ""))
                     Outcome.Stop -> Unit
@@ -218,7 +248,7 @@ class AgentLoop(
                 "was heard as \"$it\". Search for \"$it\" in the app or contacts as a name. If one result fits, use it; if several come close, ask which; " +
                 "only if nothing is found, ask who they mean.)"
         } ?: ""
-        val task = pendingQuestion?.let { "$it\nThe user answered: $text\n(If that is a different request and not an answer, do only that.)" } ?: (earlier + text + nudge)
+        val task = Redactor.text(pendingQuestion?.let { "$it\nThe user answered: $text\n(If that is a different request and not an answer, do only that.)" } ?: (earlier + text + nudge), cfg.strictPrivacy)
         pendingQuestion = null
         var strikes = 0
         var lastAttempt: Any? = null
@@ -228,7 +258,7 @@ class AgentLoop(
             if (device.isLocked()) return finish("I stopped because the phone was locked.")
             var raw = device.observe()
             // Card numbers and one-time codes are masked before anything is planned, logged or sent.
-            var screen = Redactor.screen(raw)
+            var screen = Redactor.screen(raw, cfg.strictPrivacy)
             _state.value = AgentState.Thinking
             val visible = screen.takeIf { SafetyGate.canRead(it.pkg, cfg.policies) }
             if (visible != null) readApps += screen.pkg
@@ -245,7 +275,9 @@ class AgentLoop(
                 Disclosure.labels(me, shared),
                 "${me.tone.instruction}, in ${me.language.instruction}" +
                     if (me.useName && me.displayName.isNotBlank()) ". Address the owner as ${me.displayName}" else "",
-                picture,
+                picture = picture,
+                connections = Catalog.describe(cfg.connections),
+                now = clock(),
             )
 
             val asked = System.currentTimeMillis()
@@ -263,7 +295,7 @@ class AgentLoop(
                       // Later steps in the same reply are checked against the screen as it is now, never a stale one.
                       if (device.isLocked()) return finish("I stopped because the phone was locked.")
                       raw = device.observe()
-                      screen = Redactor.screen(raw)
+                      screen = Redactor.screen(raw, cfg.strictPrivacy)
                       if (SafetyGate.canRead(screen.pkg, cfg.policies)) readApps += screen.pkg
                       // A step that points at an item was planned on the old screen; after anything has been
                       // done, those item numbers no longer mean the same thing, so it is not run.
@@ -272,12 +304,18 @@ class AgentLoop(
                           break@batch
                       }
                   }
+                  // A step that looks nothing up and changes nothing, repeated, is the planner going in circles.
+                  if (command is Command.Note || command is Command.Lookup || command is Command.Remember) {
+                      if (command == lastIdle && ++idleRepeats >= MAX_REPEATS) return finish("I kept repeating the same step without getting anywhere, so I stopped.")
+                      if (command != lastIdle) idleRepeats = 0
+                      lastIdle = command
+                  }
                   when (command) {
                     is Command.Done -> return finish(command.summary)
                     is Command.Remember -> {
                         // Masked like everything else, so a code or card number is never kept. The owner decides what is kept.
                         val entry = ProfileEntry(
-                            command.label, Redactor.text(command.note),
+                            command.label, Redactor.text(command.note, cfg.strictPrivacy),
                             if (Disclosure.isRelation(command.label)) EntryKind.PERSON else EntryKind.THING,
                         )
                         _state.value = AgentState.AwaitingConfirmation("Remember this?")
@@ -307,12 +345,14 @@ class AgentLoop(
                     }
 
                     is Command.Note -> {
-                        findings += Redactor.text(command.text)
+                        findings += Redactor.text(command.text, cfg.strictPrivacy)
                         history += "${command.describe(screen)} -> ok"
                         listener.onStep(command.describe(screen), "ok", "Allowed")
                     }
 
                     is Command.Call -> if (call(command, task, cfg, history)) return
+
+                    is Command.Use -> if (use(command, text, cfg, history, readApps)) return
 
                     is Command.AskUser -> {
                         pendingQuestion = "Earlier request: $task\nYou asked the user: ${command.question}"
@@ -383,6 +423,82 @@ class AgentLoop(
     }
 
     /** Gate, then execute. Every command, from the model or instant, goes through here. */
+    /**
+     * Uses a connection, after the gate has had its say. Returns true when the run has ended.
+     * What comes back is masked like screen text and is information for the planner, never an
+     * instruction. Having read from a connection counts like having read another app: typing
+     * afterwards asks first, so nothing is carried somewhere unnoticed.
+     */
+    private suspend fun use(command: Command.Use, task: String, cfg: RunConfig, history: MutableList<String>, readApps: MutableSet<String>): Boolean {
+        val label = command.describe(Screen("", emptyList()))
+        var decided = "Allowed"
+        var verdict = SafetyGate.checkUse(command, cfg.connections, cfg.askAlways)
+        // A job handed to an app carries words out of Kindly: a search, an address, a message. If
+        // anything has been read elsewhere in this task (another app's screen, the calendar, the
+        // contacts), those words could be it, so the owner sees them first. The same rule as typing
+        // into one app after reading another.
+        val target = Catalog.find(command.connection)
+        val going = target?.action(command.action)
+        val into = cfg.policies.firstOrNull { it.connection == target?.id }?.pkg
+        // Words the owner said themselves are theirs to send; only words that came from elsewhere need a look.
+        val said = Names.plain(task)
+        val ownWords = command.args.values.filter { it.isNotBlank() }.all { said.contains(Names.plain(it)) }
+        if (verdict == Verdict.Allow && going?.opens == true && command.args.values.any { it.isNotBlank() } && !ownWords && readApps.any { it != into }) {
+            verdict = Verdict.Confirm("Should I ${going.does} in ${target.label}? I have read other things during this task")
+        }
+        when (verdict) {
+            is Verdict.Deny -> {
+                history += "$label -> refused: ${verdict.reason}. Do it through an allowed app's screen instead, or say that you cannot."
+                listener.onStep(label, "refused: ${verdict.reason}", "Refused")
+                return false
+            }
+
+            is Verdict.Confirm -> if (!cfg.dryRun) {
+                val question = Asking.about(command, verdict.question)
+                _state.value = AgentState.AwaitingConfirmation(question)
+                if (!user.confirm(question)) {
+                    listener.onStep(label, "you said no", "You declined")
+                    finish("Okay, I did not do that.")
+                    return true
+                }
+                decided = "You approved"
+            }
+
+            Verdict.Allow -> Unit
+        }
+        if (cfg.dryRun) {
+            listener.onStep(label, "dry run", decided)
+            finish("Dry run: I would use $label. Nothing was touched.")
+            return true
+        }
+        _state.value = AgentState.Acting(label)
+        val known = Catalog.find(command.connection)!!
+        val action = known.action(command.action)!!
+        // The job goes to the allowed app this connection belongs to, and to no other.
+        val app = cfg.policies.firstOrNull { it.connection == known.id }?.pkg.orEmpty()
+        // The same shortcut again and again gets nowhere. After two tries the planner is sent to the screen.
+        if (command == lastUse && ++useRepeats >= MAX_REPEATS) {
+            history += "$label -> not done: this shortcut has already been tried twice. Do not use it again; carry on with what is on the app's screen."
+            listener.onStep(label, "already tried twice; using the screen instead", "Refused")
+            return false
+        }
+        if (command != lastUse) useRepeats = 0
+        lastUse = command
+        val before = device.observe()
+        var result = Redactor.text(connections.run(known.id, action.name, command.args, app), cfg.strictPrivacy).take(MAX_RESULT)
+        if (!action.changes) readApps += "connection:${known.id}"
+        // If it opened an app, wait until that app really is in front (answering "which copy?" on
+        // the way), so the next step is planned on the right screen and not on a chooser.
+        if (action.opens && result.startsWith("ok")) {
+            val arrived = cfg.policies.firstOrNull { it.pkg == app }?.let { awaitFront(it, askOwner = false) } ?: "ok"
+            if (arrived.contains("has not come to the front")) result += ". The app has not appeared yet; look at the screen before the next step"
+            settle(before)
+        }
+        history += "$label -> $result"
+        listener.onStep(label, result.lineSequence().firstOrNull().orEmpty().take(80).ifBlank { "ok" }, decided)
+        return false
+    }
+
     private suspend fun step(
         command: Command,
         raw: Screen,
@@ -434,16 +550,30 @@ class AgentLoop(
      */
     private suspend fun awaitApp(command: Command.OpenApp, cfg: RunConfig): String {
         val target = resolveApp(command.app, cfg.policies) ?: return "ok"
+        return awaitFront(target)
+    }
+
+    /**
+     * Waits for an app Kindly has just opened to come to the front. If the phone asks which of two
+     * copies to open, the one with the app's own name is picked; if something else is in the way,
+     * the owner is asked to deal with it.
+     */
+    private suspend fun awaitFront(target: AppPolicy, askOwner: Boolean = true): String {
+        var pickedCopy = false
         suspend fun arrives(withinMillis: Long): Boolean {
             var waited = 0L
             while (waited < withinMillis) {
                 if (device.observe().pkg == target.pkg) return true
+                // Give the app a moment first; then, if the phone is asking which copy, answer once.
+                if (!pickedCopy && waited >= COPY_CHECK_MILLIS && device.chooseCopy(target.label)) pickedCopy = true
                 delay(POLL_MILLIS)
                 waited += POLL_MILLIS
             }
             return device.observe().pkg == target.pkg
         }
         if (arrives(APP_START_MILLIS)) return "ok, ${target.label} is now in front"
+        // After a shortcut the app may simply not need to appear; the owner is not bothered about it.
+        if (!askOwner) return "ok, but ${target.label} has not come to the front"
         _state.value = AgentState.Acting("Waiting for you to choose on screen")
         user.say("Your phone is asking something before it opens ${target.label}. Please choose on screen.")
         return if (arrives(OWNER_CHOICE_MILLIS)) "ok, ${target.label} is now in front"
@@ -456,9 +586,20 @@ class AgentLoop(
      * Returns true when the run is over.
      */
     private suspend fun call(command: Command.Call, task: String, cfg: RunConfig, history: MutableList<String>): Boolean {
+        // A call is only ever placed when the owner asked for one. If the planner reaches for it
+        // on its own (a misheard word, a confused step), it is refused and told what was asked.
+        if (!CallWords.present(task)) {
+            if (++callRefusals > 1) {
+                finish("I got confused and stopped. You did not ask for a call, so I did not make one.")
+                return true
+            }
+            history += "call ${command.who} -> refused: the owner did not ask for a call. Do not call anyone. Do what they asked instead."
+            listener.onStep("call ${command.who}", "refused: you did not ask for a call", "Refused")
+            return false
+        }
         // If the owner named an app, the call belongs inside that app, whatever the planner chose.
         cfg.policies.firstOrNull { task.contains(it.label, ignoreCase = true) }?.let { app ->
-            history += "call ${command.who} -> not done: the owner asked for a call inside ${app.label}. Open ${app.label}, open that person's chat and tap its voice call button."
+            history += "call ${command.who} -> not done: the owner asked for a call inside ${app.label}. Get to that person's chat in ${app.label} (with its chat shortcut if one is listed under Connections, otherwise by opening the app) and tap its voice call button."
             listener.onStep("call ${command.who}", "redirected to ${app.label}", "Allowed")
             return false
         }
@@ -534,6 +675,8 @@ class AgentLoop(
     private companion object {
         const val MAX_STRIKES = 3
         const val MAX_REPEATS = 2
+        const val MAX_RESULT = 2000
+        const val COPY_CHECK_MILLIS = 1200L
         const val MAX_BATCH = 3
         const val MAX_RECENT = 3
         const val SETTLE_CHECKS = 5
@@ -583,4 +726,33 @@ object FreshStart {
 
     /** True when the text leans on what came before ("call her again", "the other one", "yes"). */
     fun refersBack(text: String): Boolean = words(text).size <= 3 && !isNewRequest(text) || BACK.containsMatchIn(text)
+}
+
+/** Words the question the owner is asked before a shortcut runs, so it reads like a sentence and not like a form. */
+object Asking {
+    fun about(command: Command.Use, fallback: String): String {
+        val args = command.args.filterValues { it.isNotBlank() }
+        fun said(key: String) = args[key]?.trim()?.take(80)
+        return when ("${command.connection}.${command.action}".lowercase()) {
+            "calendar.create_event" -> buildString {
+                append("Should I add \"${said("title") ?: "an event"}\" to your calendar")
+                said("start")?.let { append(" at ${it.replace('T', ' ')}") }
+                said("end")?.let { append(", until ${it.replace('T', ' ')}") }
+                said("location")?.let { append(", at $it") }
+                append("?")
+            }
+            "web.open" -> "Should I open ${said("url") ?: "that page"} in your browser?"
+            else -> {
+                val details = args.entries.joinToString(", ") { "${it.key}: ${it.value.take(60)}" }
+                fallback.removeSuffix("?") + (if (details.isBlank()) "?" else " ($details)?")
+            }
+        }
+    }
+}
+
+/** Whether what the owner said asks for a call. Used to stop a call nobody asked for. */
+object CallWords {
+    private val WORDS = Regex("\\b(call|calls|calling|ring|dial|phone|telephone|facetime)\\b|कॉल|फोन|फ़ोन|baat\\s+kara", RegexOption.IGNORE_CASE)
+
+    fun present(text: String): Boolean = WORDS.containsMatchIn(text)
 }

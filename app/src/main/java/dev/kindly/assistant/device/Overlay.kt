@@ -48,6 +48,8 @@ class Overlay(
     private val onStop: () -> Unit,
     /** Whether the owner wants the round button on screen. Read each time, so a change in Settings applies at once. */
     private val showButton: () -> Boolean = { true },
+    /** True when a spoken "stop" will be heard while Kindly works, so the overlay can say so. */
+    private val canSayStop: () -> Boolean = { false },
 ) {
     private val windows = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val density = context.resources.displayMetrics.density
@@ -79,29 +81,39 @@ class Overlay(
             typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.14f
             gravity = Gravity.CENTER
+            setSingleLine()
+            setPadding(0, 0, 0, dp(4))
         }
         body = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            maxLines = 3
+            setTextColor(words())
+            textSize = 14.5f
+            // A fixed width and a fixed two lines. While it listens the words change several times a
+            // second; a box that resized with every change drew lines half cut and on top of each other.
+            // Never wider than the screen allows, on a small phone.
+            width = minOf(dp(280), context.resources.displayMetrics.widthPixels - dp(88))
+            minLines = 2
+            maxLines = 4
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
-            maxWidth = dp(300)
+            setLineSpacing(dp(2).toFloat(), 1f)
         }
         val words = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(20), dp(12), dp(20), dp(14))
             background = GradientDrawable().apply {
-                setColor(0xEB1C1C1E.toInt())
+                setColor(card(0xFF))
                 cornerRadius = dp(22).toFloat()
-                setStroke(dp(1), 0x26FFFFFF)
+                setStroke(dp(1), line())
             }
             addView(heading)
             addView(body)
+            // As wide as its own words. Without this it was stretched or squeezed to the width of
+            // the orb below it, which cut the heading short and wrapped the words into a thin column.
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         orb = OrbView(context, density).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(132), dp(132))
+            layoutParams = LinearLayout.LayoutParams(dp(104), dp(104))
             setOnClickListener { act() }
         }
         val presence = LinearLayout(context).apply {
@@ -243,21 +255,28 @@ class Overlay(
         if (newMode == BubbleMode.IDLE) return
 
         heading.setTextColor(EMBER)
+        body.setTextColor(words())
+        (body.parent as? View)?.background = GradientDrawable().apply {
+            setColor(card(0xFF))
+            cornerRadius = dp(22).toFloat()
+            setStroke(dp(1), line())
+        }
         heading.text = when (newMode) {
-            BubbleMode.LISTENING -> "LISTENING · TAP TO CANCEL"
-            BubbleMode.WORKING -> "WORKING · TAP TO STOP"
+            BubbleMode.LISTENING -> "LISTENING · TAP HERE TO CANCEL"
+            BubbleMode.WORKING -> if (canSayStop()) "WORKING · TAP HERE OR SAY STOP" else "WORKING · TAP HERE TO STOP"
             else -> "KINDLY"
         }
         val words = text.orEmpty()
         if (body.text.toString() != words) {
-            // New words fade up into place, so a change is noticed without being jarring.
-            body.text = words
+            // The words are simply replaced. They used to slide and fade in, and while listening that
+            // restarted with every new word, so the line was always part-way through moving.
             body.animate().cancel()
-            body.alpha = 0.2f
-            body.translationY = dp(6).toFloat()
-            body.animate().alpha(1f).translationY(0f).setDuration(220).start()
+            body.alpha = 1f
+            body.translationY = 0f
+            body.text = words
         }
-        body.visibility = if (words.isBlank()) View.GONE else View.VISIBLE
+        // Always there, even when empty, so the box keeps its size.
+        body.visibility = View.VISIBLE
         orb.contentDescription = when (newMode) {
             BubbleMode.LISTENING -> "Cancel listening"
             BubbleMode.WORKING -> "Stop Kindly"
@@ -305,7 +324,7 @@ class Overlay(
     }
 
     /** Shows the question with Allow and Cancel, and suspends until one is tapped. Dismissal counts as Cancel. */
-    suspend fun confirm(question: String, byVoice: Boolean = false): Boolean {
+    suspend fun confirm(question: String, byVoice: Boolean = false, longYes: Boolean = false): Boolean {
         dismissPrompt(answer = false)
         val answer = CompletableDeferred<Boolean>()
         pendingAnswer = answer
@@ -318,7 +337,7 @@ class Overlay(
             text = "KINDLY NEEDS YOUR OK"
         }
         val text = TextView(context).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(words())
             textSize = 17f
             setPadding(0, dp(6), 0, 0)
             this.text = question
@@ -327,28 +346,40 @@ class Overlay(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             setPadding(0, dp(16), 0, 0)
-            addView(pill("Cancel", 0x2EFFFFFF) { dismissPrompt(answer = false) })
-            addView(pill("Allow", EMBER) { dismissPrompt(answer = true) })
+            addView(pill("Cancel", if (Look.current.dark) 0x2EFFFFFF else 0x1418151F, words()) { dismissPrompt(answer = false) })
+            addView(pill("Allow", Look.current.brandTo) { dismissPrompt(answer = true) })
         }
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(18), dp(20), dp(18))
             background = GradientDrawable().apply {
-                setColor(0xF51C1C1E.toInt())
+                setColor(card(0xF5))
                 cornerRadius = dp(24).toFloat()
-                setStroke(dp(1), 0x33FFFFFF)
+                setStroke(dp(1), line())
             }
             addView(label)
             addView(text)
-            if (byVoice) {
-                addView(TextView(context).apply {
-                    setTextColor(0xFFA9A9AE.toInt())
-                    textSize = 13f
-                    setPadding(0, dp(8), 0, 0)
-                    this.text = "Say \"yes\" or \"no\" after the tone, or tap a button."
-                    heardLine = this
-                })
+            // A small orb and a line of words, so it is never a guess whether a spoken answer will count.
+            val ear = OrbView(context, density).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+                show(if (byVoice) BubbleMode.LISTENING else BubbleMode.MESSAGE)
             }
+            val hint = TextView(context).apply {
+                setTextColor(words())
+                textSize = 14f
+                // With the voice check on, one word is too short to match a voice, so ask for enough words from the start.
+                this.text = if (byVoice && longYes) "Listening. Say \"yes, go ahead\" or \"no\" after the tone, or tap a button."
+                else if (byVoice) "Listening. Say \"yes\" or \"no\" after the tone, or tap a button."
+                else "Tap a button to answer. Spoken answers are switched off in Kindly's Voice settings."
+                if (byVoice) heardLine = this
+            }
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(12), 0, 0)
+                addView(ear)
+                addView(hint, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            })
             addView(buttons)
         }
         val params = baseParams().apply {
@@ -377,10 +408,11 @@ class Overlay(
     }
 
     /** Shows on the prompt what was just heard when it was not a clear yes or no. */
-    fun showHeard(words: String, needLonger: Boolean = false) {
-        heardLine?.text = if (needLonger) "I heard \"${words.take(40)}\", but that is too short to tell it's your voice. Say \"yes, go ahead\", or tap Allow."
-        else if (words.isBlank()) "I didn't hear anything. Say \"yes\" or \"no\", or tap a button."
-        else "I heard \"${words.take(40)}\". Say \"yes\" or \"no\", or tap a button."
+    fun showHeard(words: String, needLonger: Boolean = false, mismatch: Boolean = false) {
+        heardLine?.text = if (mismatch) "That didn't match your voice. Say \"yes, go ahead\" again, a little closer, or tap Allow."
+        else if (needLonger) "I heard \"${words.take(40)}\", but that is too short to tell it's your voice. Say \"yes, go ahead\", or tap Allow."
+        else if (words.isBlank()) "Still listening. I didn't catch anything yet: say \"yes\" or \"no\" a little louder, or tap a button."
+        else "I heard \"${words.take(40)}\", which is not a yes or a no. Say \"yes\" or \"no\", or tap a button."
     }
 
     private fun dismissPrompt(answer: Boolean) {
@@ -400,11 +432,11 @@ class Overlay(
         PixelFormat.TRANSLUCENT,
     )
 
-    private fun pill(label: String, color: Int, onClick: () -> Unit) = TextView(context).apply {
+    private fun pill(label: String, color: Int, words: Int = Color.WHITE, onClick: () -> Unit) = TextView(context).apply {
         text = label
         textSize = 15f
         typeface = Typeface.DEFAULT_BOLD
-        setTextColor(Color.WHITE)
+        setTextColor(words)
         setPadding(dp(24), dp(12), dp(24), dp(12))
         background = GradientDrawable().apply {
             setColor(color)
@@ -417,10 +449,15 @@ class Overlay(
         setOnClickListener { onClick() }
     }
 
+    // The colours of what is shown over other apps follow the look chosen in the app.
+    private fun words(): Int = if (Look.current.dark) Color.WHITE else 0xFF18151F.toInt()
+    private fun card(alpha: Int): Int = (alpha shl 24) or (if (Look.current.dark) (Look.current.room[1] and 0xFFFFFF) + 0x0A0A10 else 0xFFFFFF)
+    private fun line(): Int = if (Look.current.dark) 0x33FFFFFF else 0x2418151F
+
     private fun dp(value: Int): Int = (value * density).toInt()
 
     private companion object {
-        const val EMBER = 0xFFFF5B14.toInt()
+        val EMBER: Int get() = Look.current.accent
         const val RED = 0xFFE5342B.toInt()
     }
 }
@@ -477,7 +514,7 @@ internal class OrbView(context: Context, private val density: Float) : View(cont
         val r = minOf(cx, cy)
         painter.draw(canvas, cx, cy, r, mode, phase, level, density)
         if (mode == BubbleMode.WORKING) {
-            paint.color = 0xFF3B0D02.toInt()
+            paint.color = Look.current.ink
             val half = r * 0.1f
             box.set(cx - half, cy - half, cx + half, cy + half)
             canvas.drawRoundRect(box, half * 0.3f, half * 0.3f, paint)

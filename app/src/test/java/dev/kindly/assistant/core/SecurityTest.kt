@@ -1431,3 +1431,511 @@ class FetchedDetailTest {
         assertEquals(listOf("14 Lake Road, Pune"), device.typed)
     }
 }
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ConnectionsTest {
+    private val field = Screen("com.chat", listOf(UiElement(0, "EditText", "", hint = "Message", clickable = true, editable = true)))
+
+    private class Recording : Connections {
+        val used = mutableListOf<String>()
+        var reply = "ok, 1 events on Wed 17 Dec:\nWed 17 Dec 15:00 to 16:00: Dentist"
+        var handedTo = ""
+        override suspend fun run(connection: String, action: String, args: Map<String, String>, app: String): String {
+            handedTo = app
+            used += "$connection.$action ${args.toSortedMap()}"
+            return reply
+        }
+    }
+
+    private class Asked(private val answer: Boolean) : UserChannel {
+        val questions = mutableListOf<String>()
+        val said = mutableListOf<String>()
+        override suspend fun confirm(question: String): Boolean {
+            questions += question
+            return answer
+        }
+        override fun say(message: String) {
+            said += message
+        }
+    }
+
+    private val phone = object : Device {
+        val typed = mutableListOf<String>()
+        override fun observe() = field
+        override suspend fun execute(command: Command, screen: Screen): String {
+            if (command is Command.Type) typed += command.text
+            return "ok"
+        }
+    }
+
+    private fun planner(vararg steps: Command): Pair<Planner, MutableList<PlanRequest>> {
+        val seen = mutableListOf<PlanRequest>()
+        var turn = 0
+        return Planner { request ->
+            seen += request
+            Plan.Next(steps.getOrElse(turn++) { Command.Done("Done.") })
+        } to seen
+    }
+
+    private val listEvents = Command.Use("calendar", "list_events", mapOf("from" to "2026-12-17"))
+    private val addEvent = Command.Use("calendar", "create_event", mapOf("title" to "Dentist", "start" to "2026-12-17T15:00"))
+    private val alarm = Command.Use("clock", "set_alarm", mapOf("time" to "07:30"))
+
+    @Test
+    fun `the model's reply for a connection is read, with its arguments`() {
+        val parsed = CommandParser.parse("""{"action":"use","connection":"calendar","do":"create_event","args":{"title":"Dentist","start":"2026-12-17T15:00"}}""")
+        assertEquals(addEvent, parsed)
+        assertEquals(null, CommandParser.parse("""{"action":"use","connection":"calendar"}"""))
+    }
+
+    @Test
+    fun `a connection that is off is refused, whatever is asked of it`() {
+        assertTrue(SafetyGate.checkUse(listEvents, emptyMap()) is Verdict.Deny)
+        assertTrue(SafetyGate.checkUse(addEvent, mapOf("calendar" to Reach.OFF)) is Verdict.Deny)
+        assertTrue(SafetyGate.checkUse(alarm, mapOf("calendar" to Reach.ACT)) is Verdict.Deny)
+    }
+
+    @Test
+    fun `look only reads and never changes`() {
+        val look = mapOf("calendar" to Reach.LOOK)
+        assertEquals(Verdict.Allow, SafetyGate.checkUse(listEvents, look))
+        assertTrue(SafetyGate.checkUse(addEvent, look) is Verdict.Deny)
+    }
+
+    @Test
+    fun `adding to the calendar asks first, an alarm does not, and neither exists unless named`() {
+        val act = mapOf("calendar" to Reach.ACT, "clock" to Reach.ACT)
+        assertTrue(SafetyGate.checkUse(addEvent, act) is Verdict.Confirm)
+        assertEquals(Verdict.Allow, SafetyGate.checkUse(alarm, act))
+        assertTrue(SafetyGate.checkUse(Command.Use("calendar", "delete_everything"), act) is Verdict.Deny)
+        assertTrue(SafetyGate.checkUse(Command.Use("bank", "pay"), act) is Verdict.Deny)
+        // The ordinary gate never lets one through by accident.
+        assertTrue(SafetyGate.check(addEvent, field, policies) is Verdict.Deny)
+    }
+
+    @Test
+    fun `a connection goes exactly as far as the app it belongs to`() {
+        val calendar = AppPolicy("com.cal", "Calendar", canRead = true, canTap = true, canType = true)
+        assertEquals(emptyMap<String, Reach>(), Reaches.from(listOf(calendar)))
+        assertEquals(mapOf("calendar" to Reach.ACT), Reaches.from(listOf(calendar.copy(connection = "calendar"))))
+        // Look only, or "never allow" changes, means the connection only reads.
+        assertEquals(Reach.LOOK, Reaches.of(calendar.copy(connection = "calendar", canTap = false, canType = false)))
+        assertEquals(Reach.LOOK, Reaches.of(calendar.copy(connection = "calendar", blockSensitive = true)))
+        assertEquals(Reach.OFF, Reaches.of(calendar.copy(connection = "calendar", canRead = false)))
+    }
+
+    @Test
+    fun `choosing a direct connection counts as giving more room, going back to the screen does not`() {
+        val screen = AppPolicy("com.cal", "Calendar")
+        assertTrue(screen.copy(connection = "calendar").loosens(screen))
+        assertFalse(screen.loosens(screen.copy(connection = "calendar")))
+    }
+
+    @Test
+    fun `an app set to ask before every step asks even for an alarm`() {
+        val clock = AppPolicy("com.clock", "Clock", connection = "clock", confirmEveryStep = true)
+        val config = RunConfig(listOf(clock), dryRun = false)
+        assertTrue(SafetyGate.checkUse(alarm, config.connections, config.askAlways) is Verdict.Confirm)
+        assertEquals(Verdict.Allow, SafetyGate.checkUse(alarm, RunConfig(listOf(clock.copy(confirmEveryStep = false)), dryRun = false).connections))
+    }
+
+    @Test
+    fun `a job is handed to the allowed app the connection belongs to, and to no other`() = runTest {
+        val connections = Recording().apply { reply = "ok, directions are on screen" }
+        val maps = AppPolicy("com.maps.mine", "Maps", canRead = true, canTap = true, connection = "maps")
+        val (plan, _) = planner(Command.Use("maps", "navigate", mapOf("to" to "the airport")))
+        AgentLoop(this, phone, Asked(true), { RunConfig(policies + maps, dryRun = false) }, { plan }, connections = connections).submit("take me to the airport")
+        advanceUntilIdle()
+        assertEquals("com.maps.mine", connections.handedTo)
+    }
+
+    @Test
+    fun `a web address is always shown to the owner before it is opened`() {
+        val browser = AppPolicy("com.browser", "Browser", canRead = true, canTap = true, connection = "web")
+        val open = Command.Use("web", "open", mapOf("url" to "https://example.com/?q=secret"))
+        assertTrue(SafetyGate.checkUse(open, Reaches.from(listOf(browser))) is Verdict.Confirm)
+    }
+
+    @Test
+    fun `after reading the calendar, a search or a route asks first, and a no sends nothing`() = runTest {
+        val connections = Recording()
+        val user = Asked(false)
+        val apps = listOf(
+            AppPolicy("com.cal", "Calendar", canRead = true, canTap = true, connection = "calendar"),
+            AppPolicy("com.browser", "Browser", canRead = true, canTap = true, connection = "web"),
+        )
+        val (plan, _) = planner(listEvents, Command.Use("web", "search", mapOf("query" to "Dentist at 15:00 with Dr Rao")))
+        AgentLoop(this, phone, user, { RunConfig(apps, dryRun = false) }, { plan }, connections = connections).submit("what's on tomorrow")
+        advanceUntilIdle()
+        assertEquals(1, connections.used.size) // only the calendar was read; the search never went out
+        assertTrue(user.questions.single().contains("search the web"))
+    }
+
+    @Test
+    fun `with nothing read beforehand, a route starts without a question`() = runTest {
+        val connections = Recording().apply { reply = "ok, directions are on screen" }
+        val user = Asked(true)
+        val home = object : Device {
+            override fun observe() = Screen("com.launcher", emptyList())
+            override suspend fun execute(command: Command, screen: Screen) = "ok"
+        }
+        val maps = listOf(AppPolicy("com.maps.mine", "Maps", canRead = true, canTap = true, connection = "maps"))
+        val (plan, _) = planner(Command.Use("maps", "navigate", mapOf("to" to "the airport")))
+        AgentLoop(this, home, user, { RunConfig(maps, dryRun = false) }, { plan }, connections = connections).submit("take me to the airport")
+        advanceUntilIdle()
+        assertTrue(user.questions.isEmpty())
+        assertEquals(1, connections.used.size)
+    }
+
+    @Test
+    fun `every connection can be described, and look only never opens or changes anything`() {
+        for (connection in Catalog.ALL) {
+            val app = AppPolicy("pkg.${connection.id}", connection.label, canRead = true, canTap = false, connection = connection.id)
+            for (action in connection.actions) {
+                val verdict = SafetyGate.checkUse(Command.Use(connection.id, action.name), Reaches.from(listOf(app)))
+                assertEquals("${connection.id}.${action.name}", action.changes, verdict is Verdict.Deny)
+            }
+            assertTrue(connection.what.isNotBlank() && connection.actions.all { it.label.isNotBlank() })
+        }
+    }
+
+    @Test
+    fun `the planner is told only about connections that are on, and only what each may do`() {
+        assertTrue(Catalog.describe(emptyMap()).isEmpty())
+        val look = Catalog.describe(mapOf("calendar" to Reach.LOOK)).single()
+        assertTrue(look.startsWith("calendar:") && look.contains("list_events") && !look.contains("create_event"))
+        assertEquals(2, Catalog.describe(mapOf("calendar" to Reach.ACT, "clock" to Reach.ACT)).size)
+    }
+
+    @Test
+    fun `reading the calendar runs straight away and the result reaches the planner`() = runTest {
+        val connections = Recording()
+        val user = Asked(true)
+        val (plan, seen) = planner(listEvents, Command.Done("You have the dentist at three."))
+        AgentLoop(this, phone, user, { RunConfig(policies, dryRun = false, connections = mapOf("calendar" to Reach.LOOK)) }, { plan }, connections = connections, clock = { "Wednesday" })
+            .submit("what's on tomorrow")
+        advanceUntilIdle()
+        assertEquals(1, connections.used.size)
+        assertTrue(user.questions.isEmpty())
+        assertTrue(seen[1].history.single().contains("Dentist"))
+        assertEquals("Wednesday", seen.first().now)
+        assertEquals("You have the dentist at three.", user.said.single())
+    }
+
+    @Test
+    fun `adding an event waits for a yes, and a no means nothing is added`() = runTest {
+        for (answer in listOf(true, false)) {
+            val connections = Recording()
+            val user = Asked(answer)
+            val (plan, _) = planner(addEvent)
+            AgentLoop(this, phone, user, { RunConfig(policies, dryRun = false, connections = mapOf("calendar" to Reach.ACT)) }, { plan }, connections = connections)
+                .submit("add the dentist tomorrow at three")
+            advanceUntilIdle()
+            assertTrue(user.questions.single().contains("Dentist"))
+            assertEquals(if (answer) 1 else 0, connections.used.size)
+        }
+    }
+
+    @Test
+    fun `with the connection off nothing runs and the planner is told to find another way`() = runTest {
+        val connections = Recording()
+        val (plan, seen) = planner(addEvent)
+        AgentLoop(this, phone, Asked(true), { RunConfig(policies, dryRun = false) }, { plan }, connections = connections).submit("add the dentist tomorrow at three")
+        advanceUntilIdle()
+        assertTrue(connections.used.isEmpty())
+        assertTrue(seen[1].history.single().contains("refused"))
+    }
+
+    @Test
+    fun `in dry run a connection is described and not used`() = runTest {
+        val connections = Recording()
+        val user = Asked(true)
+        val (plan, _) = planner(alarm)
+        AgentLoop(this, phone, user, { RunConfig(policies, dryRun = true, connections = mapOf("clock" to Reach.ACT)) }, { plan }, connections = connections).submit("wake me at half seven")
+        advanceUntilIdle()
+        assertTrue(connections.used.isEmpty())
+        assertTrue(user.said.single().startsWith("Dry run"))
+    }
+
+    @Test
+    fun `what was read from the calendar is not typed into an app without asking`() = runTest {
+        val user = Asked(false)
+        val (plan, _) = planner(listEvents, Command.Type(0, "Dentist at 15:00"))
+        AgentLoop(this, phone, user, { RunConfig(policies, dryRun = false, connections = mapOf("calendar" to Reach.LOOK)) }, { plan }, connections = Recording())
+            .submit("tell the chat what I have on tomorrow")
+        advanceUntilIdle()
+        assertEquals(1, user.questions.size)
+        assertTrue(phone.typed.isEmpty())
+    }
+
+    @Test
+    fun `a card number in what a connection returns is masked before the planner sees it`() = runTest {
+        val connections = Recording().apply { reply = "ok, 1 events:\nPay with card 4111 1111 1111 1111" }
+        val (plan, seen) = planner(listEvents)
+        AgentLoop(this, phone, Asked(true), { RunConfig(policies, dryRun = false, connections = mapOf("calendar" to Reach.LOOK)) }, { plan }, connections = connections).submit("what's on tomorrow")
+        advanceUntilIdle()
+        assertFalse(seen[1].history.single().contains("4111 1111 1111 1111"))
+    }
+}
+
+class MaskingTest {
+    private fun hidden(text: String, secret: String, strict: Boolean = false) {
+        val out = Redactor.text(text, strict)
+        assertFalse("still shows \"$secret\" in: $out", out.contains(secret))
+    }
+
+    private fun kept(text: String, strict: Boolean = false) = assertEquals(text, Redactor.text(text, strict))
+
+    @Test
+    fun `money and identity numbers are hidden`() {
+        hidden("Card 4111 1111 1111 1111 exp 12/29", "4111 1111 1111 1111")
+        hidden("A/c no 123456789012 IFSC HDFC0001234", "123456789012")
+        hidden("Account number: 00112233445566", "00112233445566")
+        hidden("IBAN DE89 3704 0044 0532 0130 00", "3704 0044")
+        hidden("Aadhaar 2345 6789 0123", "2345 6789 0123")
+        hidden("PAN: ABCDE1234F", "ABCDE1234F")
+        hidden("Pay to asha@okhdfcbank", "asha@okhdfcbank")
+        hidden("Passport no. Z1234567", "Z1234567")
+    }
+
+    @Test
+    fun `codes, passwords and keys are hidden`() {
+        hidden("Your OTP is 482913. Do not share it.", "482913")
+        hidden("UPI PIN 4821", "4821")
+        hidden("CVV 123", "123")
+        hidden("Wifi password: Sunflower#2024", "Sunflower#2024")
+        hidden("api_key = abcd1234efgh5678", "abcd1234efgh5678")
+        hidden("Use sk-proj-AbCdEf0123456789AbCdEf0123456789", "AbCdEf0123456789")
+        hidden("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456", "eyJzdWIiOiIxMjM0NTY3ODkwIn0")
+    }
+
+    @Test
+    fun `ordinary text and ordinary numbers are left alone`() {
+        kept("Milk 1 L, ₹68")
+        kept("Meeting at 15:00 in room 204")
+        kept("Order 78451236 arrives Friday")
+        kept("Call Sam on 98765 43210")
+        kept("Write to sam@example.com")
+        kept("The password field is empty")
+        kept("12 unread messages")
+    }
+
+    @Test
+    fun `strict mode also hides phone numbers and email addresses`() {
+        hidden("Call Sam on +91 98765 43210", "98765 43210", strict = true)
+        hidden("Write to sam@example.com", "sam@example.com", strict = true)
+        kept("Meeting at 15:00 in room 204", strict = true)
+        kept("Milk 1 L, ₹68", strict = true)
+    }
+
+    @Test
+    fun `the hint inside a field is masked as well as its text`() {
+        val screen = Screen("com.chat", listOf(UiElement(0, "EditText", "", hint = "OTP 482913", clickable = true, editable = true)))
+        assertFalse(Redactor.screen(screen).elements.single().hint.contains("482913"))
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RequestMaskingTest {
+    @Test
+    fun `a card number said aloud in a request never reaches the model`() = runTest {
+        var sent = ""
+        val device = object : Device {
+            override fun observe() = Screen("com.chat", emptyList())
+            override suspend fun execute(command: Command, screen: Screen) = "ok"
+        }
+        val user = object : UserChannel {
+            override suspend fun confirm(question: String) = true
+            override fun say(message: String) {}
+        }
+        val planner = Planner { request ->
+            sent = request.task
+            Plan.Next(Command.Done("ok"))
+        }
+        AgentLoop(this, device, user, { RunConfig(policies, dryRun = false) }, { planner }).submit("fill in my card 4111 1111 1111 1111 on this page")
+        advanceUntilIdle()
+        assertFalse(sent.contains("4111 1111 1111 1111"))
+        assertTrue(sent.contains("[card number hidden]"))
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class TwoCopiesTest {
+    /** A phone with two copies of the chat app: opening it shows a "which one?" question until one is picked. */
+    private class DualPhone(private val picks: Boolean) : Device {
+        var front = "com.launcher"
+        var chooserShown = false
+        var picked = 0
+        val tapped = mutableListOf<String>()
+        override fun observe(): Screen = when (front) {
+            "com.chat" -> Screen("com.chat", listOf(UiElement(0, "ImageButton", "Send", clickable = true), UiElement(1, "ImageButton", "Voice call", clickable = true)))
+            else -> Screen(front, emptyList())
+        }
+        override suspend fun execute(command: Command, screen: Screen): String {
+            if (command is Command.OpenApp) {
+                front = "android"
+                chooserShown = true
+            }
+            if (command is Command.Tap) tapped += screen.element(command.target)?.label.orEmpty()
+            return "ok"
+        }
+        override suspend fun chooseCopy(label: String): Boolean {
+            if (!chooserShown || !picks) return false
+            picked++
+            chooserShown = false
+            front = "com.chat"
+            return true
+        }
+    }
+
+    private class Hands(private val phone: DualPhone) : Connections {
+        var used = 0
+        override suspend fun run(connection: String, action: String, args: Map<String, String>, app: String): String {
+            used++
+            phone.front = "android"
+            phone.chooserShown = true
+            return "ok, the chat is open with the message already typed. It is NOT sent yet: tap the Send button on the screen now to send it"
+        }
+    }
+
+    private val user = object : UserChannel {
+        val said = mutableListOf<String>()
+        override suspend fun confirm(question: String) = true
+        override fun say(message: String) {
+            said += message
+        }
+    }
+
+    private val chat = listOf(AppPolicy("com.chat", "Chat", canRead = true, canTap = true, canType = true, connection = "whatsapp"))
+
+    @Test
+    fun `when the phone asks which copy, the one with the app's name is picked and the message goes on to be sent`() = runTest {
+        val phone = DualPhone(picks = true)
+        val hands = Hands(phone)
+        var turn = 0
+        val planner = Planner {
+            when (turn++) {
+                0 -> Plan.Next(Command.Use("whatsapp", "chat", mapOf("to" to "+911234567890", "text" to "On my way")))
+                1 -> Plan.Next(Command.Tap(0, risky = true))
+                else -> Plan.Next(Command.Done("Sent."))
+            }
+        }
+        AgentLoop(this, phone, user, { RunConfig(chat, dryRun = false) }, { planner }, connections = hands).submit("message Sam on chat that I'm on my way")
+        advanceUntilIdle()
+        assertEquals(1, phone.picked)
+        assertEquals(1, hands.used)
+        assertEquals(listOf("Send"), phone.tapped)
+        assertEquals("Sent.", user.said.last())
+    }
+
+    @Test
+    fun `opening the app by name gets past the same question`() = runTest {
+        val phone = DualPhone(picks = true)
+        var turn = 0
+        val planner = Planner {
+            if (turn++ == 0) Plan.Next(Command.OpenApp("Chat")) else Plan.Next(Command.Tap(1, risky = true))
+        }
+        val loop = AgentLoop(this, phone, user, { RunConfig(chat, dryRun = false) }, { planner }, maxSteps = 2)
+        loop.submit("call Sam on chat")
+        advanceUntilIdle()
+        assertEquals(1, phone.picked)
+        assertEquals(listOf("Voice call"), phone.tapped)
+    }
+
+    @Test
+    fun `a shortcut that gets nowhere is not tried a third time`() = runTest {
+        val phone = DualPhone(picks = false)
+        val hands = Hands(phone)
+        val asked = mutableListOf<List<String>>()
+        val same = Command.Use("whatsapp", "chat", mapOf("to" to "+911234567890"))
+        var turn = 0
+        val planner = Planner { request ->
+            asked += request.history
+            if (turn++ < 4) Plan.Next(same) else Plan.Next(Command.Done("I could not open the chat."))
+        }
+        AgentLoop(this, phone, user, { RunConfig(chat, dryRun = false) }, { planner }, connections = hands).submit("message Sam on chat")
+        advanceUntilIdle()
+        assertEquals(2, hands.used)
+        assertTrue(asked.last().any { it.contains("already been tried twice") })
+    }
+}
+
+class AskingTest {
+    @Test
+    fun `the question before adding an event reads like a sentence`() {
+        val question = Asking.about(Command.Use("calendar", "create_event", mapOf("title" to "Dentist", "start" to "2026-12-17T15:00")), "Should I add an event?")
+        assertEquals("Should I add \"Dentist\" to your calendar at 2026-12-17 15:00?", question)
+    }
+
+    @Test
+    fun `a web address is shown in full before it is opened`() {
+        val question = Asking.about(Command.Use("web", "open", mapOf("url" to "https://example.com/a?b=c")), "Should I open a web page?")
+        assertTrue(question.contains("https://example.com/a?b=c"))
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class NoUnaskedCallTest {
+    private val phone = object : Device {
+        val dialled = mutableListOf<String>()
+        override fun observe() = Screen("com.video", emptyList())
+        override suspend fun execute(command: Command, screen: Screen) = "ok"
+        override fun contacts(name: String) = listOf(Contact("Sam", "+911234567890"))
+        override suspend fun placeCall(number: String): String {
+            dialled += number
+            return "ok"
+        }
+    }
+
+    private class Said : UserChannel {
+        val said = mutableListOf<String>()
+        override suspend fun confirm(question: String) = true
+        override fun say(message: String) {
+            said += message
+        }
+    }
+
+    @Test
+    fun `asking for a song never ends in a phone call, whatever the planner tries`() = runTest {
+        val user = Said()
+        val seen = mutableListOf<List<String>>()
+        var turn = 0
+        val planner = Planner { request ->
+            seen += request.history
+            if (turn++ < 3) Plan.Next(Command.Call("Sam")) else Plan.Next(Command.Done("Playing it."))
+        }
+        AgentLoop(this, phone, user, { RunConfig(policies, dryRun = false, allowCalls = true) }, { planner }).submit("play the song Kesariya on video")
+        advanceUntilIdle()
+        assertTrue(phone.dialled.isEmpty())
+        assertTrue(seen[1].single().contains("did not ask for a call"))
+        assertTrue(user.said.last().contains("did not ask for a call"))
+    }
+
+    @Test
+    fun `a real request to call still goes through`() = runTest {
+        val user = Said()
+        AgentLoop(this, phone, user, { RunConfig(policies, dryRun = false, allowCalls = true) }, { Planner { Plan.Next(Command.Call("Sam")) } }).submit("please ring Sam for me")
+        advanceUntilIdle()
+        assertEquals(listOf("+911234567890"), phone.dialled)
+    }
+
+    @Test
+    fun `the words that mean a call are recognised, and near misses are not`() {
+        for (asked in listOf("call Sam", "Ring mum please", "phone the office", "Sam ko call karo", "सैम को कॉल करो", "dial 100")) assertTrue(asked, CallWords.present(asked))
+        for (asked in listOf("play the song Kesariya", "recall my last order", "open the calendar", "search for phones under 20000".replace("phones", "mobiles"))) assertFalse(asked, CallWords.present(asked))
+    }
+
+    @Test
+    fun `writing the same note over and over stops the task`() = runTest {
+        val user = Said()
+        var turns = 0
+        val planner = Planner {
+            turns++
+            Plan.Next(Command.Note("price is 68"))
+        }
+        AgentLoop(this, phone, user, { RunConfig(policies, dryRun = false) }, { planner }).submit("what does milk cost on video")
+        advanceUntilIdle()
+        assertTrue(turns <= 4)
+        assertTrue(user.said.last().contains("repeating the same step"))
+    }
+}

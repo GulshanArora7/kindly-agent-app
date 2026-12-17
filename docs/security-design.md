@@ -32,13 +32,33 @@ from that. This page lists each protection and, at the end, what is not protecte
 
 **What is kept from the model**
 
-- **Masking.** Card numbers and one-time codes are hidden before a screen is planned on, logged
-  or sent.
+- **Masking.** Hidden on the phone before a screen is planned on, logged or sent: payment card
+  numbers; one-time codes and PINs; bank and identity numbers (account numbers, IBAN, PAN,
+  Aadhaar, passport and similar); payment IDs; passwords written out in text; and keys or tokens.
+  The same masking is applied to what the owner asks, to notes kept during a task, and to
+  whatever a shortcut returns.
+- **Stricter masking** (optional). Phone numbers and email addresses are hidden too. Kindly can
+  still message and call contacts, because it looks numbers up on the phone itself.
 - **Passwords.** Password fields are never read or filled.
 - **Profile.** Only the details a request mentions are sent with it. Entries marked private are
   never sent.
 - **Screen pictures** are off unless you switch them on for a particular app, because a picture
   cannot be masked the way text is.
+
+**Shortcuts**
+
+- **Off by default, per app.** A shortcut exists only for an app the owner allowed and switched
+  shortcuts on for. An app cannot be set to a shortcut it does not have.
+- **The app's level applies.** *Look only* refuses every shortcut that changes or opens
+  anything. "Never allow" for sending, paying and deleting does the same.
+- **One app, no other.** A job is handed to the allowed app the shortcut belongs to.
+- **Changes ask first** where they matter: adding a calendar event, opening a web address.
+- **Sending is never a shortcut.** Email, text and WhatsApp shortcuts only put the written
+  message on screen; the Send tap goes through the gate and asks.
+- **No leaving with what was read.** If anything else has been read during a task, handing
+  words to an app through a shortcut (a search, a route, a message) asks first and shows them.
+- **Results are information.** What a shortcut returns is masked and treated like screen text,
+  never as an instruction.
 
 **Voice**
 
@@ -46,7 +66,9 @@ from that. This page lists each protection and, at the end, what is not protecte
 - **A spoken no always counts; a spoken yes must be clear.** Anything unclear is never taken as
   a yes.
 - **Only your voice** (optional). Requests in another voice are ignored, and a yes too short to
-  check is not accepted.
+  check is not accepted. Kindly makes the recording itself and compares it with the owner's
+  voiceprint on the phone. Only a recording that passes is handed on to be recognised, so the
+  words acted on are the words of the voice that was checked.
 - **It does not listen to itself.** The microphone waits until Kindly has finished speaking.
 
 **The phone**
@@ -70,7 +92,8 @@ from that. This page lists each protection and, at the end, what is not protecte
 - **Loop guard.** The same step on the same screen, repeated, stops the task.
 - **Step limit and daily limit.** A task ends after a fixed number of steps, and model requests
   are capped per day.
-- **Instant stop.** Tapping the orb halts everything.
+- **Instant stop.** Tapping the orb halts everything. With hands-free on, so does saying "stop",
+  which is heard by the same on-phone keyword model as the name.
 - **Activity history.** Every request, step and verdict is recorded on the phone, so you can see
   afterwards exactly what happened.
 
@@ -83,7 +106,8 @@ by unit tests (`./gradlew testDebugUnitTest`). The main files:
 |---|---|
 | `SafetyGate.kt` | The verdict for every step |
 | `AgentLoop.kt` | The loop, its limits, and the checks around calls and names |
-| `Redactor.kt` | Masking of card numbers and codes |
+| `Redactor.kt` | Masking of numbers, codes, passwords and keys |
+| `Connections.kt` | What each shortcut can do, and how far each may go |
 | `Names.kt` | Exact-name matching |
 | `Profile.kt` | Which profile details a request may take with it |
 

@@ -52,6 +52,9 @@ object SafetyGate {
         // A phone call always waits for the owner. The loop looks the contact up and words the question.
         is Command.Call -> Verdict.Confirm("Should I call ${command.who}?")
 
+        // Connections have their own check, [checkUse]. One that arrives here by mistake is refused.
+        is Command.Use -> Verdict.Deny("that connection could not be checked")
+
         is Command.OpenApp -> {
             val target = resolveApp(command.app, policies)
             when {
@@ -111,6 +114,20 @@ object SafetyGate {
     }
 
     /** Pictures are never taken of money, security or system apps, whatever the setting says. */
+    /**
+     * The verdict for using a connection. Off means refused; "look only" refuses anything that
+     * changes something; and what is allowed may still wait for the owner's yes.
+     */
+    fun checkUse(command: Command.Use, reach: Map<String, Reach>, askAlways: Set<String> = emptySet()): Verdict {
+        val connection = Catalog.find(command.connection) ?: return Verdict.Deny("there is no connection called \"${command.connection}\"")
+        val action = connection.action(command.action) ?: return Verdict.Deny("${connection.label} cannot \"${command.action}\"")
+        return when (reach[connection.id] ?: Reach.OFF) {
+            Reach.OFF -> Verdict.Deny("no allowed app is set to work through the ${connection.label} connection", "You can choose that for the app in Kindly's Apps tab")
+            Reach.LOOK -> if (action.changes) Verdict.Deny("that app is set to look only, so ${connection.label} cannot change anything", "You can raise its level in Kindly's Apps tab") else Verdict.Allow
+            Reach.ACT -> if (action.asks || (action.changes && connection.id in askAlways)) Verdict.Confirm("Should I ${action.does}?") else Verdict.Allow
+        }
+    }
+
     fun seesPictures(policy: AppPolicy): Boolean = policy.canSee && policy.canRead && AppRules.risk(policy.pkg) == AppRisk.NORMAL
 
     private fun pointer(target: Int, risky: Boolean, verb: String, screen: Screen, policies: List<AppPolicy>): Verdict =

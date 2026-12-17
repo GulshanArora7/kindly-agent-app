@@ -1,13 +1,39 @@
 package dev.kindly.assistant.ui
 
+import dev.kindly.assistant.device.LastHeard
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.layout.width
+import dev.kindly.assistant.device.VoiceLevel
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import dev.kindly.assistant.core.Command
+import dev.kindly.assistant.core.Connection
+import dev.kindly.assistant.core.ConnectionAction
+import dev.kindly.assistant.core.Reaches
+import dev.kindly.assistant.core.SafetyGate
+import dev.kindly.assistant.core.Verdict
+import dev.kindly.assistant.device.Look
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.spring
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.DateRange
@@ -19,7 +45,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import dev.kindly.assistant.R
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,21 +66,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -86,7 +105,6 @@ import dev.kindly.assistant.core.VoiceStrictness
 import dev.kindly.assistant.data.Provider
 import dev.kindly.assistant.data.RunRecord
 import dev.kindly.assistant.device.SttEngine
-import dev.kindly.assistant.device.WhisperSize
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -116,23 +134,101 @@ private fun AppPolicy.caution(): String = when {
     else -> "Asks before sending"
 }
 
-/** The access level as a coloured tag: teal for looking, indigo for navigating, amber for full help. */
+private val Level.icon
+    get() = when (this) {
+        Level.LOOK -> KindlyIcons.Eye
+        Level.NAVIGATE -> KindlyIcons.Pointer
+        Level.FULL -> KindlyIcons.Pen
+    }
+
+/**
+ * The access level as a tag with its own symbol: an eye for looking, a pointer for navigating, a
+ * pen for full help. Quiet for the cautious levels, the selection colour once it may do everything.
+ */
 @Composable
 private fun LevelBadge(level: Level) {
-    val colors = MaterialTheme.colorScheme
-    // Cooler for the cautious levels, warmer as it is allowed to do more.
-    val (background, foreground) = when (level) {
-        Level.LOOK -> Color.White.copy(alpha = 0.12f) to Color.White
-        Level.NAVIGATE -> Color(0xFF7C3AED).copy(alpha = 0.30f) to Color(0xFFE2D4FF)
-        Level.FULL -> Ember.copy(alpha = 0.26f) to Color(0xFFFFD9C7)
-    }
-    Surface(color = background, contentColor = foreground, shape = RoundedCornerShape(50)) {
+    val full = level == Level.FULL
+    val shape = RoundedCornerShape(50)
+    Row(
+        Modifier.clip(shape)
+            .background(if (full) Ember.copy(alpha = 0.20f) else Veil(if (level == Level.NAVIGATE) 0.14f else 0.09f))
+            .border(1.dp, if (full) Ember.copy(alpha = 0.55f) else Veil(0.14f), shape)
+            .padding(start = 7.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(level.icon, contentDescription = null, tint = if (full) Chosen else Chalk, modifier = Modifier.size(14.dp))
         Text(
             level.title,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+            modifier = Modifier.padding(start = 5.dp),
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
+            color = if (full) OnTint else Chalk,
+            maxLines = 1,
         )
+    }
+}
+
+/** Three bars that fill as the access grows: one for looking, two for navigating, three for full help. */
+@Composable
+private fun LevelMeter(level: Level) {
+    val filled = level.ordinal + 1
+    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.Bottom) {
+        repeat(3) { i ->
+            Box(
+                Modifier.size(width = 4.dp, height = (7 + i * 4).dp).clip(RoundedCornerShape(50))
+                    .background(if (i < filled) Chosen else Veil(0.18f)),
+            )
+        }
+    }
+}
+
+/** A dashed outline with a plus in it: the place the next app goes. */
+@Composable
+private fun AddAnotherTile(onClick: () -> Unit) {
+    val line = Veil(0.28f)
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(20.dp)).press(onClick = onClick)
+            .drawBehind {
+                drawRoundRect(
+                    line, cornerRadius = CornerRadius(20.dp.toPx()),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx(), pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(14f, 10f))),
+                )
+            }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(40.dp).clip(CircleShape).background(Chosen.copy(alpha = 0.16f)).border(1.dp, Chosen.copy(alpha = 0.6f), CircleShape), contentAlignment = Alignment.Center) {
+            Icon(KindlyIcons.Plus, contentDescription = null, tint = Chosen, modifier = Modifier.size(20.dp))
+        }
+        Column(Modifier.padding(start = 12.dp)) {
+            Text("Add another app", style = MaterialTheme.typography.titleSmall, color = Chalk)
+        }
+    }
+}
+
+
+/** The lit card under the title: the apps' icons, how many, and how they split by level. */
+@Composable
+private fun AllowedSummary(policies: List<AppPolicy>) {
+    Row(
+        Modifier.fillMaxWidth().glass(radius = 26.dp, tint = Color(Shown.glow[0])).padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (policies.isNotEmpty()) {
+            Row(Modifier.padding(end = 14.dp), horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
+                policies.take(3).forEach { AppIcon(it.pkg, it.label, 38.dp) }
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                when (policies.size) {
+                    0 -> "No apps yet"
+                    1 -> "1 app allowed"
+                    else -> "${policies.size} apps allowed"
+                },
+                style = MaterialTheme.typography.titleMedium, color = Chalk,
+            )
+        }
     }
 }
 
@@ -151,7 +247,7 @@ private fun starterPolicy(app: InstalledApp): AppPolicy {
 }
 
 @Composable
-fun AppsScreen(vm: MainViewModel, initiallyOpen: String? = null) {
+fun AppsScreen(vm: MainViewModel, initiallyOpen: String? = null, onAskFor: (String) -> Unit = {}) {
     var picking by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<AppPolicy?>(null) }
 
@@ -161,33 +257,31 @@ fun AppsScreen(vm: MainViewModel, initiallyOpen: String? = null) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "title") {
-                Hero("Permissions", "Allowed apps", "It never reads or touches anything else.") {
-                    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        HeroPill(if (vm.policies.size == 1) "1 app allowed" else "${vm.policies.size} apps allowed")
-                        Row(
-                            Modifier.clip(RoundedCornerShape(50)).background(Ember).clickable { picking = true }.padding(horizontal = 14.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                            Text("Add app", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp))
-                        }
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Hero("Permissions", "Allowed apps", "", compact = false, modifier = Modifier.weight(1f))
+                        GlossButton("Add app", { picking = true }, Modifier.padding(start = 12.dp, bottom = 6.dp), icon = KindlyIcons.Plus, height = 48.dp)
                     }
+                    AllowedSummary(vm.policies)
                 }
             }
             if (vm.policies.isEmpty()) {
                 item(key = "empty") {
                     SectionCard("Nothing allowed yet") {
                         Text(
-                            "Add the apps you want help with. For each one you choose how much it may do, " +
-                                "and what happens before it sends, pays or deletes.",
+                            "Add the apps you want help with.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
             }
             items(vm.policies, key = { it.pkg }) { policy ->
-                PolicyCard(policy, startOpen = policy.pkg == initiallyOpen, onChange = vm::updatePolicy, onRemove = { vm.removeApp(policy.pkg) })
+                PolicyCard(
+                    policy, startOpen = policy.pkg == initiallyOpen, offers = remember(policy.pkg) { vm.connectionFor(policy.pkg) },
+                    onAskFor = onAskFor, onChange = vm::updatePolicy, onRemove = { vm.removeApp(policy.pkg) },
+                )
             }
+            item(key = "add-another") { AddAnotherTile { picking = true } }
         }
     }
 
@@ -211,7 +305,7 @@ fun AppsScreen(vm: MainViewModel, initiallyOpen: String? = null) {
                 }
             },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) { PolicyEditor(current) { draft = it } }
+                Column(Modifier.verticalScroll(rememberScrollState())) { PolicyEditor(current, vm.connectionFor(current.pkg), onAskFor) { draft = it } }
             },
             confirmButton = {
                 Button(onClick = {
@@ -225,120 +319,347 @@ fun AppsScreen(vm: MainViewModel, initiallyOpen: String? = null) {
 }
 
 @Composable
-private fun PolicyCard(policy: AppPolicy, startOpen: Boolean, onChange: (AppPolicy) -> Unit, onRemove: () -> Unit) {
+private fun PolicyCard(
+    policy: AppPolicy, startOpen: Boolean, offers: Connection?, onAskFor: (String) -> Unit, onChange: (AppPolicy) -> Unit, onRemove: () -> Unit,
+) {
     var open by rememberSaveable(policy.pkg) { mutableStateOf(startOpen) }
+    var removing by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
+    val direct = offers != null && policy.connection == offers.id
 
-    Column(Modifier.fillMaxWidth().glass(radius = 24.dp).animateContentSize(spring(dampingRatio = 0.85f, stiffness = 320f))) {
-        Row(
-            Modifier.fillMaxWidth().press { open = !open }.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AppIcon(policy.pkg, policy.label, 52.dp)
-            Column(Modifier.weight(1f).padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(policy.label, style = MaterialTheme.typography.titleLarge, color = Color.White)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LevelBadge(policy.level)
+    // Removing an app is never done on a single tap, and it says plainly what goes and what stays.
+    if (removing) {
+        AlertDialog(
+            onDismissRequest = { removing = false },
+            title = { Text("Remove ${policy.label}?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Kindly will stop reading and touching ${policy.label} straight away, and its settings here are deleted.")
                     Text(
-                        policy.caution(),
-                        modifier = Modifier.padding(start = 8.dp),
+                        "What stays: past requests in Activity, until you clear it there. Anything already sent to your model provider " +
+                            "while Kindly worked in ${policy.label} cannot be taken back.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,
                     )
                 }
-            }
-            Icon(
-                if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = if (open) "Hide options" else "Show options",
-                tint = colors.onSurfaceVariant,
-            )
-        }
-        if (open) {
-            Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                PolicyEditor(policy, onChange)
-                TextButton(onClick = onRemove, modifier = Modifier.align(Alignment.End)) {
-                    Text("Remove ${policy.label}", color = colors.error)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    removing = false
+                    onRemove()
+                }) { Text("Remove", color = colors.error) }
+            },
+            dismissButton = { TextButton(onClick = { removing = false }) { Text("Keep") } },
+        )
+    }
+
+    Column(Modifier.fillMaxWidth().glass(radius = 26.dp, tint = if (open) Color(Shown.glow[0]) else Color.Unspecified).animateContentSize(spring(dampingRatio = 0.85f, stiffness = 320f))) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 72.dp).press { open = !open }.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppIcon(policy.pkg, policy.label, 46.dp)
+            Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(policy.label, style = MaterialTheme.typography.titleMedium, color = Chalk, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                // On a narrow phone the note moves under the chip rather than being cut to "Asks…".
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (direct) ModeTag(direct = true) else LevelBadge(policy.level)
+                    Text(
+                        if (direct) summary(policy, offers!!) else policy.caution(),
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
+            LevelMeter(policy.level)
+            Box(
+                Modifier.padding(start = 10.dp).size(30.dp).clip(CircleShape).background(Veil(if (open) 0.16f else 0.08f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    KindlyIcons.ChevronDown,
+                    contentDescription = if (open) "Hide options" else "Show options",
+                    tint = if (open) Chosen else Mist,
+                    modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = if (open) 180f else 0f },
+                )
+            }
         }
+        if (open) {
+            Box(Modifier.padding(horizontal = 14.dp).fillMaxWidth().height(1.dp).background(Veil(0.10f)))
+            Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                PolicyEditor(policy, offers, onAskFor, onChange)
+                Text(
+                    "Remove ${policy.label}",
+                    color = colors.error,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.align(Alignment.End).clip(RoundedCornerShape(50)).press { removing = true }.padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
+    }
+}
+
+/** One line for a closed card: what the connection lets Kindly do in this app. */
+private fun summary(policy: AppPolicy, connection: Connection): String {
+    val verdicts = connection.actions.map { it to verdict(policy, connection, it) }
+    val allowed = verdicts.filter { it.second != Verdict.Deny::class }.map { it.first.label.replaceFirstChar { c -> c.lowercase() } }
+    val asks = verdicts.any { it.second == Verdict.Confirm::class }
+    return when {
+        allowed.isEmpty() -> "Nothing allowed yet"
+        else -> allowed.joinToString(", ").replaceFirstChar { it.uppercase() } + if (asks) " · asks first" else ""
+    }
+}
+
+/** What the safety gate would say to one action, given this app's settings. The screen shows exactly what the gate enforces. */
+private fun verdict(policy: AppPolicy, connection: Connection, action: ConnectionAction) =
+    SafetyGate.checkUse(Command.Use(connection.id, action.name), Reaches.from(listOf(policy)), Reaches.askAlways(listOf(policy)))::class
+
+/** A small tag saying which way Kindly works an app. */
+@Composable
+private fun ModeTag(direct: Boolean) {
+    Row(
+        Modifier.clip(RoundedCornerShape(50)).background(if (direct) Ember.copy(alpha = 0.20f) else Veil(0.12f))
+            .border(1.dp, if (direct) Ember.copy(alpha = 0.55f) else Veil(0.14f), RoundedCornerShape(50)).padding(horizontal = 9.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Glyph(direct, if (direct) OnTint else Chalk, 12.dp)
+        Text(
+            if (direct) "Shortcuts" else "Screen",
+            modifier = Modifier.padding(start = 4.dp),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = if (direct) OnTint else Chalk,
+        )
+    }
+}
+
+/** A lightning bolt for "direct", a phone outline for "through the screen". */
+@Composable
+private fun Glyph(direct: Boolean, tint: Color, size: androidx.compose.ui.unit.Dp) {
+    androidx.compose.foundation.Canvas(Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        if (direct) {
+            val bolt = androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * 0.58f, 0f); lineTo(w * 0.14f, h * 0.58f); lineTo(w * 0.46f, h * 0.58f)
+                lineTo(w * 0.38f, h); lineTo(w * 0.86f, h * 0.40f); lineTo(w * 0.54f, h * 0.40f); close()
+            }
+            drawPath(bolt, tint)
+        } else {
+            val line = w * 0.11f
+            drawRoundRect(
+                tint, topLeft = androidx.compose.ui.geometry.Offset(w * 0.22f, line / 2), size = androidx.compose.ui.geometry.Size(w * 0.56f, h - line),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.14f), style = androidx.compose.ui.graphics.drawscope.Stroke(line),
+            )
+            drawLine(tint, androidx.compose.ui.geometry.Offset(w * 0.42f, h * 0.80f), androidx.compose.ui.geometry.Offset(w * 0.58f, h * 0.80f), line, androidx.compose.ui.graphics.StrokeCap.Round)
+        }
+    }
+}
+
+/** A tappable panel that lights up in the accent colour when it is the chosen one. */
+@Composable
+private fun Pick(selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit, content: @Composable () -> Unit) {
+    val shape = RoundedCornerShape(16.dp)
+    val edge by animateColorAsState(if (selected) Chosen.copy(alpha = 0.85f) else Veil(0.10f), label = "pick edge")
+    val top by animateColorAsState(if (selected) Chosen.copy(alpha = 0.20f) else Veil(0.08f), label = "pick top")
+    val bottom by animateColorAsState(if (selected) Chosen.copy(alpha = 0.07f) else Veil(0.03f), label = "pick bottom")
+    Box(
+        modifier.clip(shape).background(Brush.verticalGradient(listOf(top, bottom)))
+            .border(if (selected) 1.5.dp else 1.dp, edge, shape).press(onClick = onClick).padding(horizontal = 14.dp, vertical = 12.dp),
+    ) { content() }
+}
+
+/** The dot of a chosen option: a lit disc in the selection colour with a tick, or an empty ring. */
+@Composable
+private fun PickMark(selected: Boolean) {
+    Box(
+        Modifier.size(22.dp).clip(CircleShape).background(if (selected) Chosen else Color.Transparent)
+            .border(1.5.dp, if (selected) Chosen else Veil(0.35f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (selected) Icon(KindlyIcons.Check, contentDescription = "Chosen", tint = OnChosen, modifier = Modifier.size(14.dp))
+    }
+}
+
+/** A small heading inside a card: the selection colour's tick, then the words. */
+@Composable
+private fun Heading(text: String) {
+    Row(Modifier.padding(top = 10.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(width = 3.dp, height = 12.dp).clip(RoundedCornerShape(50)).background(Chosen))
+        Text(text, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = Chalk, modifier = Modifier.padding(start = 8.dp))
     }
 }
 
 /** The permission choices for one app. Used both when adding an app and when editing it later. */
 @Composable
-private fun PolicyEditor(policy: AppPolicy, onChange: (AppPolicy) -> Unit) {
+private fun PolicyEditor(policy: AppPolicy, offers: Connection?, onAskFor: (String) -> Unit, onChange: (AppPolicy) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val direct = offers != null && policy.connection == offers.id
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (AppRules.risk(policy.pkg) == AppRisk.HIGH) {
-            Surface(color = colors.tertiaryContainer, shape = RoundedCornerShape(14.dp)) {
-                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Warning, contentDescription = null, tint = colors.onTertiaryContainer, modifier = Modifier.size(20.dp))
-                    Text(
-                        "This looks like a money, security or system app, so it starts on the strictest settings.",
-                        modifier = Modifier.padding(start = 10.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onTertiaryContainer,
-                    )
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.tertiary.copy(alpha = 0.14f)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Warning, contentDescription = null, tint = colors.tertiary, modifier = Modifier.size(20.dp))
+                Text(
+                    "Sensitive app: starts on the strictest settings.",
+                    modifier = Modifier.padding(start = 10.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Chalk,
+                )
+            }
+        }
+
+        // Offered only for the kinds of app Kindly can also reach directly.
+        if (offers != null) {
+            Heading("How Kindly works here")
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ModeTile(direct = false, selected = !direct, title = "Screen only", detail = "", note = "Works for everything", Modifier.weight(1f).fillMaxHeight()) {
+                    onChange(policy.copy(connection = ""))
+                }
+                ModeTile(direct = true, selected = direct, title = "Screen + shortcuts", detail = "", note = "Faster", Modifier.weight(1f).fillMaxHeight()) {
+                    // A connection that only makes changes is no use on "look only", so choosing it allows them.
+                    val ready = if (offers.onlyActs) policy.copy(canTap = true, blockSensitive = false) else policy
+                    onChange(ready.copy(connection = offers.id))
+                    onAskFor(offers.id)
                 }
             }
         }
 
-        Text("How much it may do", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
-        Level.entries.forEach { level ->
-            val selected = policy.level == level
-            Surface(
-                modifier = Modifier.fillMaxWidth().clickable { onChange(policy.at(level)) },
-                shape = RoundedCornerShape(14.dp),
-                color = if (selected) colors.primaryContainer else colors.surfaceContainerLowest,
-                border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) colors.primary else colors.outlineVariant),
-            ) {
-                Row(Modifier.padding(end = 14.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = selected, onClick = { onChange(policy.at(level)) })
-                    Column {
-                        Text(level.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                        Text(level.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    }
-                }
-            }
-        }
-
-        if (policy.level != Level.LOOK) {
-            Text(
-                "Before it sends, pays or deletes",
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.onSurfaceVariant,
-                modifier = Modifier.padding(top = 4.dp),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Choice("Ask me", !policy.blockSensitive) { onChange(policy.copy(blockSensitive = false)) }
-                Choice("Never allow", policy.blockSensitive) { onChange(policy.copy(blockSensitive = true)) }
-            }
-            SwitchRow(
-                "Ask before every step",
-                "Each tap and each bit of typing waits for your OK.",
-                policy.confirmEveryStep,
-            ) { onChange(policy.copy(confirmEveryStep = it)) }
-        }
-        if (AppRules.risk(policy.pkg) == AppRisk.NORMAL) {
-            SwitchRow(
-                "See the screen as a picture",
-                "For apps that show little text, such as shopping apps. A picture of this app's screen is sent to your model with each step. It cannot be masked the way text is, and it costs a little more.",
-                policy.canSee,
-            ) { onChange(policy.copy(canSee = it)) }
-        }
+        if (direct) DirectOptions(policy, offers!!, onChange)
+        ScreenOptions(policy, onChange)
     }
 }
 
 @Composable
+private fun ModeTile(direct: Boolean, selected: Boolean, title: String, detail: String, note: String, modifier: Modifier, onClick: () -> Unit) {
+    Pick(selected, modifier, onClick) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(34.dp).clip(CircleShape).background(if (selected) Chosen else Veil(0.10f)), contentAlignment = Alignment.Center) {
+                    Glyph(direct, if (selected) OnChosen else Chalk, 16.dp)
+                }
+                Spacer(Modifier.weight(1f))
+                PickMark(selected)
+            }
+            Text(title, style = MaterialTheme.typography.titleMedium, color = Chalk)
+            if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = Mist)
+            Text(note, style = MaterialTheme.typography.labelMedium, color = if (selected) OnTint else Mist)
+        }
+    }
+}
+
+/**
+ * With a direct connection the choices are about that connection, in its own words: what it can
+ * do, and what waits for a yes. Each line shows what the safety gate will actually decide.
+ */
+@Composable
+private fun DirectOptions(policy: AppPolicy, connection: Connection, onChange: (AppPolicy) -> Unit) {
+    Heading("Shortcuts for this app")
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Veil(0.05f)).border(1.dp, Veil(0.10f), RoundedCornerShape(20.dp))) {
+        connection.actions.forEachIndexed { index, action ->
+            if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Veil(0.08f)))
+            val decided = verdict(policy, connection, action)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(action.label, style = MaterialTheme.typography.bodyLarge, color = if (decided == Verdict.Deny::class) Mist else Chalk, modifier = Modifier.weight(1f))
+                val (words, back, front) = when (decided) {
+                    Verdict.Deny::class -> Triple("Off", Veil(0.08f), Mist)
+                    Verdict.Confirm::class -> Triple("Asks first", Ember.copy(alpha = 0.24f), OnTint)
+                    else -> Triple("Allowed", Color(0xFF22C55E).copy(alpha = 0.20f), if (Shown.dark) Color(0xFFBBF7D0) else Color(0xFF166534))
+                }
+                Text(
+                    words, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = front,
+                    modifier = Modifier.clip(RoundedCornerShape(50)).background(back).padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+
+    val changes = policy.canTap && !policy.blockSensitive
+    // Only where there is something to read as well: otherwise switching changes off would leave nothing.
+    // What each shortcut is allowed follows from the level chosen below, so there is one set of limits, not two.
+    if (!changes && connection.actions.any { it.changes }) {
+        Note("Some are off at this level.")
+    }
+}
+
+/** Working through the screen: how far in it may go, and what happens before anything costly. */
+@Composable
+private fun ScreenOptions(policy: AppPolicy, onChange: (AppPolicy) -> Unit) {
+    Heading("How much Kindly may do in this app")
+    Level.entries.forEach { level ->
+        val selected = policy.level == level
+        Pick(selected, Modifier.fillMaxWidth(), onClick = { onChange(policy.at(level)) }) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PickMark(selected)
+                Column(Modifier.padding(start = 12.dp)) {
+                    Text(level.title, style = MaterialTheme.typography.titleSmall, color = Chalk)
+                    Text(level.detail, style = MaterialTheme.typography.bodySmall, color = Mist)
+                }
+            }
+        }
+    }
+
+    if (policy.level != Level.LOOK) {
+        Heading("Before it sends, pays or deletes")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Pick(!policy.blockSensitive, Modifier.weight(1f), onClick = { onChange(policy.copy(blockSensitive = false)) }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PickMark(!policy.blockSensitive)
+                    Text("Ask me", style = MaterialTheme.typography.titleSmall, color = Chalk, modifier = Modifier.padding(start = 10.dp))
+                }
+            }
+            Pick(policy.blockSensitive, Modifier.weight(1f), onClick = { onChange(policy.copy(blockSensitive = true)) }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    PickMark(policy.blockSensitive)
+                    Text("Never allow", style = MaterialTheme.typography.titleSmall, color = Chalk, modifier = Modifier.padding(start = 10.dp))
+                }
+            }
+        }
+        SwitchRow(
+            "Ask before every step",
+            "",
+            policy.confirmEveryStep,
+        ) { onChange(policy.copy(confirmEveryStep = it)) }
+    }
+    if (AppRules.risk(policy.pkg) == AppRisk.NORMAL) {
+        SwitchRow(
+            "See the screen as a picture",
+            "A picture of this app's screen is sent to your model with each step. Pictures cannot be masked.",
+            policy.canSee,
+        ) { onChange(policy.copy(canSee = it)) }
+    }
+}
+
+/**
+ * A group of choices that wraps onto more lines when they do not fit across. On a narrow phone,
+ * or with large text, a plain row squeezes the last choice until its letters stack one per line.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Choices(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+}
+
+/** A choice among a few, as a pill: in the accent colour when it is the one chosen. */
+@Composable
 private fun Choice(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = { Text(label) },
-        leadingIcon = if (selected) {
-            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
-        } else null,
-    )
+    // The chosen one is filled solid; the rest are quiet. Never broken across lines: a choice that does not fit moves down whole.
+    val fill by animateColorAsState(if (selected) Chosen else Veil(0.08f), label = "choice")
+    val shape = RoundedCornerShape(50)
+    // The chosen one carries a tick as well as the colour.
+    Row(
+        Modifier.minimumInteractiveComponentSize().clip(shape).background(fill)
+            .then(if (selected) Modifier.drawBehind { drawRect(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.30f), Color.White.copy(alpha = 0f)), endY = size.height * 0.6f)) } else Modifier)
+            .border(1.dp, if (selected) Color.White.copy(alpha = 0.40f) else Veil(0.12f), shape)
+            .press(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (selected) Icon(KindlyIcons.Check, contentDescription = "Chosen", tint = OnChosen, modifier = Modifier.padding(end = 6.dp).size(14.dp))
+        Text(label, style = MaterialTheme.typography.labelLarge, color = if (selected) OnChosen else Chalk, maxLines = 1, softWrap = false)
+    }
 }
 
 @Composable
@@ -390,23 +711,25 @@ fun ActivityScreen(vm: MainViewModel) {
         modifier = Modifier.fillMaxSize(),
     ) {
         item(key = "title") {
-            Hero("History", "Activity", "Everything it was asked and did. Kept on this phone only.") {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Hero("History", "Activity", "", Modifier.weight(1f))
+                    if (runs.isNotEmpty()) {
+                        Text(
+                            "Clear",
+                            modifier = Modifier.padding(start = 8.dp).minimumInteractiveComponentSize().glass(radius = 50.dp, lifted = true).press { confirmClear = true }.padding(horizontal = 16.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = Chalk,
+                        )
+                    }
+                }
                 if (runs.isNotEmpty()) {
-                    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HeroPill(if (runs.size == 1) "1 request" else "${runs.size} requests")
-                        Surface(
-                            onClick = { confirmClear = true },
-                            color = Color.White,
-                            contentColor = Night,
-                            shape = RoundedCornerShape(50),
-                        ) {
-                            Text(
-                                "Clear",
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
+                    val stopped = runs.count { r -> r.steps.any { !it.result.startsWith("ok") && it.result != "dry run" } }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Stat("${runs.size}", if (runs.size == 1) "request" else "requests", Modifier.weight(1f))
+                        Stat("${runs.sumOf { it.steps.size }}", "steps", Modifier.weight(1f))
+                        Stat("$stopped", "stopped", Modifier.weight(1f), warn = stopped > 0)
                     }
                 }
             }
@@ -437,6 +760,15 @@ fun ActivityScreen(vm: MainViewModel) {
     }
 }
 
+/** One figure and its caption on a lit tile. */
+@Composable
+private fun Stat(value: String, label: String, modifier: Modifier, warn: Boolean = false) {
+    Column(modifier.glass(radius = 22.dp, tint = if (warn) MaterialTheme.colorScheme.tertiary else Color.Unspecified).padding(horizontal = 14.dp, vertical = 12.dp)) {
+        Text(value, color = Chalk, fontFamily = Display, fontWeight = FontWeight.Medium, fontSize = 26.sp, lineHeight = 32.sp)
+        Text(label, style = MaterialTheme.typography.labelMedium, color = Mist, maxLines = 1)
+    }
+}
+
 @Composable
 private fun RunCard(run: RunRecord) {
     var open by rememberSaveable(run.id) { mutableStateOf(false) }
@@ -448,14 +780,15 @@ private fun RunCard(run: RunRecord) {
         val refused = run.steps.any { !it.result.startsWith("ok") && it.result != "dry run" }
         Row(Modifier.padding(16.dp)) {
           Box(
-              Modifier.padding(end = 14.dp).size(40.dp).clip(CircleShape).background((if (refused) colors.tertiary else Ember).copy(alpha = 0.16f)),
+              Modifier.padding(end = 14.dp).size(38.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.18f))
+                  .border(1.5.dp, (if (refused) colors.tertiary else Chosen).copy(alpha = 0.8f), CircleShape),
               contentAlignment = Alignment.Center,
           ) {
               Icon(
-                  if (refused) Icons.Filled.Warning else Icons.Filled.Check,
+                  if (refused) KindlyIcons.Warning else KindlyIcons.Check,
                   contentDescription = if (refused) "Something was refused or failed" else "Went through",
-                  tint = if (refused) colors.tertiary else Ember,
-                  modifier = Modifier.size(20.dp),
+                  tint = if (refused) colors.tertiary else Chosen,
+                  modifier = Modifier.size(19.dp),
               )
           }
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -472,7 +805,7 @@ private fun RunCard(run: RunRecord) {
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant,
             )
-            Text(run.request, style = MaterialTheme.typography.titleLarge, color = Color.White)
+            Text(run.request, style = MaterialTheme.typography.titleLarge, color = Chalk)
             Text(run.outcome ?: "In progress…", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             if (open) {
                 Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -499,23 +832,19 @@ private fun EnrolmentDialog(vm: MainViewModel) {
             Text(
                 when (state) {
                     is Enrolment.Downloading -> "Getting the voice model"
-                    is Enrolment.Speak -> "Phrase ${state.number} of ${state.total}"
+                    is Enrolment.Speak -> "Teach Kindly your voice"
                     Enrolment.Done -> "Your voice is set up"
                     is Enrolment.Failed -> "That didn't work"
                     Enrolment.Idle -> ""
-                }
+                },
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 when (state) {
                     is Enrolment.Downloading -> Text("Downloading, ${state.percent}%. This happens once.")
-                    is Enrolment.Speak -> {
-                        Text(if (state.retry) "I didn't catch that. Please say it again:" else "Say this out loud, in your normal voice:")
-                        Text("“${state.phrase}”", style = MaterialTheme.typography.titleLarge, color = Ember)
-                        Text("It moves on by itself when you stop talking.", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Enrolment.Done -> Text("Kindly will now ignore other voices. If it turns you away too often, choose Relaxed; if others get through, choose Strict.")
+                    is Enrolment.Speak -> SpeakStep(state)
+                    Enrolment.Done -> Text("Other voices are now ignored.")
                     is Enrolment.Failed -> Text(state.message)
                     Enrolment.Idle -> Unit
                 }
@@ -527,6 +856,61 @@ private fun EnrolmentDialog(vm: MainViewModel) {
             }
         },
     )
+}
+
+/**
+ * One phrase of the voice set-up. It always says what is happening: which phrase out of how
+ * many, whether the microphone is open, and what became of the last try. While it listens, the
+ * bars move with the speaker's voice, so there is no doubt it can hear.
+ */
+@Composable
+private fun SpeakStep(state: Enrolment.Speak) {
+    val listening = state.stage == Enrolment.Stage.LISTENING
+    // Which phrase this is, as a row of marks: done, current, still to come.
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        repeat(state.total) { i ->
+            val done = i < state.number - 1 || (i == state.number - 1 && state.stage == Enrolment.Stage.GOT_IT)
+            Box(
+                Modifier.size(width = if (i == state.number - 1) 26.dp else 10.dp, height = 10.dp).clip(RoundedCornerShape(50))
+                    .background(if (done) Color(0xFF22C55E) else if (i == state.number - 1) Ember else Veil(0.2f)),
+            )
+        }
+        Text("Phrase ${state.number} of ${state.total}", style = MaterialTheme.typography.labelLarge, color = Mist, modifier = Modifier.padding(start = 6.dp))
+    }
+    Text("“${state.phrase}”", style = MaterialTheme.typography.titleMedium, color = Chalk)
+    VoiceBars(active = listening)
+    val (words, colour) = when (state.stage) {
+        Enrolment.Stage.GET_READY -> (if (state.retry) "Let's try that one again. Get ready…" else "Get ready…") to Mist
+        Enrolment.Stage.LISTENING -> "Listening now. Say the phrase out loud." to Ember
+        Enrolment.Stage.GOT_IT -> "Got it." to Color(0xFF22C55E)
+        Enrolment.Stage.MISSED -> "I didn't hear that. A little louder, please." to MaterialTheme.colorScheme.tertiary
+    }
+    Text(words, style = MaterialTheme.typography.titleSmall, color = colour)
+}
+
+/** Bars that rise and fall with the voice while the microphone is open, and lie flat while it is not. */
+@Composable
+private fun VoiceBars(active: Boolean) {
+    val still = LocalStill.current
+    val level by produceState(0f, active) {
+        if (!active || still) {
+            value = if (active) 0.6f else 0f
+            return@produceState
+        }
+        while (true) {
+            withFrameNanos { }
+            value += (VoiceLevel.now() - value) * 0.3f
+        }
+    }
+    val shape = listOf(0.45f, 0.75f, 1f, 0.75f, 0.45f)
+    Row(Modifier.height(44.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        shape.forEach { part ->
+            Box(
+                Modifier.width(8.dp).height((6 + 38 * level * part).dp).clip(RoundedCornerShape(50))
+                    .background(if (active) Ember else Veil(0.25f)),
+            )
+        }
+    }
 }
 
 private enum class SettingsPage(val title: String, val blurb: String) {
@@ -552,7 +936,7 @@ fun SettingsScreen(vm: MainViewModel, onAskForCalls: () -> Unit = {}, initialPag
     // Most settings take effect the moment they are changed. This shows that it happened.
     val stored = listOf(
         vm.provider, vm.dryRun, vm.protectSettings, vm.dailyLimit, vm.speakReplies, vm.voiceConfirm, vm.conversation,
-        vm.floatingButton, vm.allowCalls, vm.wakeWord, vm.voiceLock, vm.voiceStrictness, vm.sttEngine, vm.sttLocalSize,
+        vm.floatingButton, vm.allowCalls, vm.wakeWord, vm.voiceLock, vm.voiceStrictness, vm.sttEngine,
         vm.profile, vm.routines, vm.policies, vm.modelNote == "Saved.", vm.sttUnsaved,
     ).hashCode()
     var justSaved by remember { mutableStateOf(false) }
@@ -578,51 +962,154 @@ fun SettingsScreen(vm: MainViewModel, onAskForCalls: () -> Unit = {}, initialPag
                 if (protections == 5) "Everything is locked down." else "Open Privacy or Safety to see what to tighten.",
             )
             SavedLine(justSaved)
+            LookPicker(vm)
             SettingsPage.entries.forEach { item -> HubRow(item, status(item, vm)) { open = item.name } }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 4.dp)) {
-                GlassDot(modifier = Modifier.clip(CircleShape).clickable { open = null }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to settings", tint = Color.White)
+                GlassDot(size = 48.dp, modifier = Modifier.clip(CircleShape).clickable { open = null }) {
+                    Icon(KindlyIcons.Back, contentDescription = "Back to settings", tint = Chalk, modifier = Modifier.size(22.dp))
                 }
                 Column(Modifier.padding(start = 14.dp)) {
                     Text("Settings", style = MaterialTheme.typography.labelLarge, color = Mist)
-                    Text(page.title, color = Color.White, fontSize = 26.sp, lineHeight = 32.sp)
+                    Text(page.title, color = Chalk, fontSize = 26.sp, lineHeight = 32.sp)
                 }
             }
             SavedLine(justSaved)
-            when (page) {
-                SettingsPage.MODEL -> ModelSettings(vm, onAskForCalls)
-                SettingsPage.VOICE -> VoiceSettings(vm, onAskForCalls)
-                SettingsPage.SAFETY -> SafetySettings(vm, onAskForCalls)
-                SettingsPage.CALLS -> CallSettings(vm, onAskForCalls)
-                SettingsPage.ROUTINES -> RoutineSettings(vm)
-                SettingsPage.PROFILE -> ProfileSettings(vm, onAskForCalls)
-                SettingsPage.PRIVACY -> PrivacySettings(vm, onAskForCalls)
+            // On these pages every card carries a "Saved" or "Not saved" tag in its corner.
+            CompositionLocalProvider(LocalShowSaved provides true) {
+                when (page) {
+                    SettingsPage.MODEL -> ModelSettings(vm, onAskForCalls)
+                    SettingsPage.VOICE -> VoiceSettings(vm, onAskForCalls)
+                    SettingsPage.SAFETY -> SafetySettings(vm, onAskForCalls)
+                    SettingsPage.CALLS -> CallSettings(vm, onAskForCalls)
+                    SettingsPage.ROUTINES -> RoutineSettings(vm)
+                    SettingsPage.PROFILE -> ProfileSettings(vm, onAskForCalls)
+                    SettingsPage.PRIVACY -> PrivacySettings(vm, onAskForCalls)
+                }
+            }
+            // One button at the foot of every page: it saves what is typed, or confirms nothing is left to save.
+            val typed = when (page) {
+                SettingsPage.MODEL -> vm.modelUnsaved
+                SettingsPage.VOICE -> vm.sttUnsaved
+                else -> false
+            }
+            PageFooter(
+                unsaved = typed,
+                onSave = { if (page == SettingsPage.MODEL) vm.saveModel() else vm.saveStt() },
+                onDone = { open = null },
+            )
+        }
+    }
+}
+
+/** Light or dark. Tapping one repaints the app at once. */
+@Composable
+private fun LookPicker(vm: MainViewModel) {
+    SectionCard("Appearance") {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Look.entries.forEach { look ->
+                val chosen = vm.look == look
+                // The picture above the name, so three fit side by side on a narrow phone.
+                Column(
+                    Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                        .background(if (chosen) Chosen.copy(alpha = 0.14f) else Veil(0.05f))
+                        .border(if (chosen) 1.5.dp else 1.dp, if (chosen) Chosen else Veil(0.08f), RoundedCornerShape(16.dp))
+                        .press { vm.updateLook(look) }.padding(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(10.dp))
+                            .background(androidx.compose.ui.graphics.Brush.verticalGradient(look.room.map { Color(it) }))
+                            .border(1.dp, Veil(0.16f), RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier.size(20.dp).clip(CircleShape).background(
+                                androidx.compose.ui.graphics.Brush.sweepGradient(listOf(Color(look.orb[0]), Color(look.orb[1]), Color(look.orb[2]), Color(look.orb[0]))),
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) { Box(Modifier.size(8.dp).clip(CircleShape).background(Color.White)) }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (chosen) Icon(KindlyIcons.Check, contentDescription = "Chosen", tint = Chosen, modifier = Modifier.padding(end = 4.dp).size(14.dp))
+                        Text(look.title, style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.Bold else FontWeight.SemiBold, color = Chalk, maxLines = 1)
+                    }
+                }
+            }
+        }
+        Heading("Size of everything")
+        Choices {
+            Scale.entries.forEach { option -> Choice(option.title, vm.displaySize == option) { vm.updateDisplaySize(option) } }
+        }
+    }
+}
+
+/**
+ * The foot of a settings page. With typing still unsaved it is the Save button; otherwise it says
+ * everything is saved and takes the owner back.
+ */
+@Composable
+private fun PageFooter(unsaved: Boolean, onSave: () -> Unit, onDone: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (unsaved) {
+            GlossButton("Save changes", onSave, Modifier.fillMaxWidth(), height = 54.dp)
+            Text("Not saved yet", style = MaterialTheme.typography.bodySmall, color = Mist, modifier = Modifier.align(Alignment.CenterHorizontally))
+        } else {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 54.dp).glass(radius = 50.dp, lifted = true).press(onClick = onDone).padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Box(Modifier.size(22.dp).clip(CircleShape).background(Brand), contentAlignment = Alignment.Center) {
+                    Icon(KindlyIcons.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                }
+                Text("Everything is saved · Done", style = MaterialTheme.typography.titleSmall, color = Chalk, modifier = Modifier.padding(start = 10.dp))
             }
         }
     }
 }
 
-/** Shown where a Save button would be, when there is nothing left to save. */
+/**
+ * How anything typed gets saved, the same on every page. While there are changes it is a wide,
+ * unmissable button; once they are kept it turns into a quiet line saying so. It is never a
+ * greyed-out button, which looks broken.
+ */
 @Composable
-private fun SavedMark() {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = Ember, modifier = Modifier.size(18.dp))
-        Text("Saved", modifier = Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge, color = Color.White)
+private fun SaveBar(dirty: Boolean, saved: String, onSave: () -> Unit, beside: (@Composable () -> Unit)? = null) {
+    Column(Modifier.fillMaxWidth().animateContentSize(spring(dampingRatio = 0.85f, stiffness = 320f)), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (dirty) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(MaterialTheme.colorScheme.tertiary))
+                Text("You have changes that are not saved yet.", style = MaterialTheme.typography.bodySmall, color = Chalk, modifier = Modifier.padding(start = 8.dp))
+            }
+            GlossButton("Save changes", onSave, Modifier.fillMaxWidth(), height = 52.dp)
+        } else {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Veil(0.06f)).border(1.dp, Veil(0.08f), RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(KindlyIcons.Check, contentDescription = null, tint = Chosen, modifier = Modifier.size(18.dp))
+                Text(saved, style = MaterialTheme.typography.bodyMedium, color = Chalk, modifier = Modifier.padding(start = 10.dp).weight(1f))
+            }
+        }
+        beside?.invoke()
     }
 }
 
-/** Tells the owner their change has been kept, since most settings have no Save button to press. */
+/**
+ * Switches and choices are kept the moment they change. This slides in for a moment to say so,
+ * and is otherwise not there at all.
+ */
 @Composable
 private fun SavedLine(justSaved: Boolean) {
-    Row(Modifier.fillMaxWidth().glass(radius = 14.dp, lifted = justSaved).padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = if (justSaved) Ember else Mist, modifier = Modifier.size(18.dp))
-        Text(
-            if (justSaved) "Saved" else "Changes are saved as you make them. Fields with a Save button are saved when you tap it.",
-            modifier = Modifier.padding(start = 10.dp),
-            style = if (justSaved) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
-            color = if (justSaved) Color.White else Mist,
-        )
+    AnimatedVisibility(visible = justSaved) {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(50)).background(Ember.copy(alpha = 0.16f)).padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(KindlyIcons.Check, contentDescription = null, tint = Chosen, modifier = Modifier.size(18.dp))
+            Text("Saved", style = MaterialTheme.typography.titleSmall, color = Chalk, modifier = Modifier.padding(start = 10.dp))
+        }
     }
 }
 
@@ -655,25 +1142,33 @@ private fun status(page: SettingsPage, vm: MainViewModel): String = when (page) 
 @Composable
 private fun HubRow(page: SettingsPage, status: String, onOpen: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().glass().clickable(onClick = onOpen).padding(horizontal = 16.dp, vertical = 14.dp),
+        Modifier.fillMaxWidth().heightIn(min = 68.dp).glass(radius = 24.dp).press(onClick = onOpen).padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        GlassDot(size = 46.dp) {
+        // The icon sits in a small lit tile in the orb's violet and pink.
+        val tile = RoundedCornerShape(13.dp)
+        Box(
+            Modifier.size(42.dp).clip(tile)
+                .background(Brush.linearGradient(listOf(Color(Shown.brandFrom).copy(alpha = 0.55f), Color(Shown.brandTo).copy(alpha = 0.40f))))
+                .border(1.dp, Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.38f), Color.White.copy(alpha = 0.05f))), tile),
+            contentAlignment = Alignment.Center,
+        ) {
+            val tint = if (Shown.dark) Color.White else Chalk
             when (page) {
-                SettingsPage.MODEL -> Icon(Icons.Filled.Build, contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
-                SettingsPage.VOICE -> Icon(painterResource(R.drawable.ic_mic), contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
-                SettingsPage.SAFETY -> Icon(Icons.Filled.Lock, contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
-                SettingsPage.CALLS -> Icon(Icons.Filled.Call, contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
-                SettingsPage.PROFILE -> Icon(Icons.Filled.Person, contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
-                SettingsPage.ROUTINES -> Icon(Icons.Filled.DateRange, contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
-                SettingsPage.PRIVACY -> Icon(Icons.Filled.Info, contentDescription = null, tint = Ember, modifier = Modifier.size(22.dp))
+                SettingsPage.MODEL -> Icon(Icons.Filled.Build, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                SettingsPage.VOICE -> Icon(painterResource(R.drawable.ic_mic), contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                SettingsPage.SAFETY -> Icon(KindlyIcons.Shield(false), contentDescription = null, tint = tint, modifier = Modifier.size(21.dp))
+                SettingsPage.CALLS -> Icon(Icons.Filled.Call, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                SettingsPage.PROFILE -> Icon(Icons.Filled.Person, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                SettingsPage.ROUTINES -> Icon(Icons.Filled.DateRange, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                SettingsPage.PRIVACY -> Icon(Icons.Filled.Info, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
             }
         }
         Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
-            Text(page.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Color.White)
+            Text(page.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Chalk)
             Text(status, style = MaterialTheme.typography.bodySmall, color = Mist, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Mist)
+        Icon(KindlyIcons.ChevronRight, contentDescription = null, tint = Mist, modifier = Modifier.size(20.dp))
     }
 }
 
@@ -681,7 +1176,7 @@ private fun HubRow(page: SettingsPage, status: String, onOpen: () -> Unit) {
 private fun ModelSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     var showKey by remember { mutableStateOf(false) }
-        SectionCard("Model") {
+        SectionCard("Model", unsaved = vm.modelUnsaved) {
             Column {
                 Provider.entries.forEach { option ->
                     Row(
@@ -717,7 +1212,6 @@ private fun ModelSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                 value = vm.apiKey,
                 onValueChange = vm::updateApiKey,
                 label = { Text(if (vm.provider == Provider.CUSTOM) "Key (optional)" else "API key") },
-                supportingText = { Text("Stored encrypted on this phone. Sent only to this provider.") },
                 singleLine = true,
                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -728,20 +1222,17 @@ private fun ModelSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (vm.modelUnsaved) Button(onClick = { vm.saveModel() }) { Text("Save") } else SavedMark()
-                OutlinedButton(onClick = vm::testModel, enabled = !vm.modelTesting) { Text("Test connection") }
+            SaveBar(dirty = vm.modelUnsaved, saved = "Your model and key are saved.", onSave = { vm.saveModel() }) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = vm::testModel, enabled = !vm.modelTesting) { Text("Test connection") }
+                    Text(
+                        vm.modelNote?.takeIf { it != "Saved." } ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
-            val note = vm.modelNote
-            Text(
-                text = when {
-                    vm.modelUnsaved -> "You have changes that are not saved yet."
-                    note != null -> note
-                    else -> "Test connection sends one tiny request to check your key and model name."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (vm.modelUnsaved) colors.tertiary else colors.onSurfaceVariant,
-            )
         }
 }
 
@@ -749,21 +1240,16 @@ private fun ModelSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
 private fun VoiceSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
     val colors = MaterialTheme.colorScheme
         SectionCard("Only respond to my voice") {
-            Text(
-                "Kindly learns your voice and ignores requests and spoken answers from anyone else. It runs on this phone, and your voiceprint never leaves it.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
             if (vm.voiceEnrolled) {
                 SwitchRow(
                     "Only respond to my voice",
-                    if (vm.sttEngine.recordsItself) "Other voices are ignored. Typing and tapping still work."
-                    else "Needs one of the Whisper speech engines, chosen below.",
+                    "",
+                    if (vm.sttEngine.canCheckVoice) "" else "Needs Whisper through a service on this Android version",
                     vm.voiceLock,
                     vm::updateVoiceLock,
                 )
-                Text("How sure it must be", style = MaterialTheme.typography.bodyLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Heading("How sure it must be")
+                Choices {
                     VoiceStrictness.entries.forEach { level ->
                         Choice(level.label, vm.voiceStrictness == level) { vm.updateVoiceStrictness(level) }
                     }
@@ -774,82 +1260,53 @@ private fun VoiceSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                 }
             } else {
                 Button(onClick = vm::startEnrolment) { Text("Set up my voice") }
-                Text(
-                    "You'll say four short phrases. The first time, it downloads a 27 MB voice model.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
             }
-            Text(
-                "This keeps other people, a TV or a child from setting Kindly off. It is not a lock: a recording of you could pass, so the Allow prompts stay as they are.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
+            Note("It is not a lock: a recording of your voice could pass.")
         }
         SectionCard("Hands-free") {
             SwitchRow(
                 "Say \"Kindly\" to start",
-                "Say \"Kindly, open my messages\" with no button. It listens only while the phone is unlocked and the screen is on, and everything it hears stays on the phone.",
+                "Listens only while the phone is unlocked and the screen is on. What it hears stays on the phone.",
                 vm.wakeWord,
                 vm::updateWakeWord,
-            )
-            Text(
-                "A small listening model inside the app hears the name, within about half a second, and nothing is sent anywhere until a request follows it. The microphone stays open while it listens, so expect more battery use and the phone's green microphone dot. With \"Only respond to my voice\" on, other voices are ignored.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
             )
             if (vm.wakeWord) {
                 val running by vm.service.collectAsState()
                 val heard by (running?.handsFreeStatus ?: remember { MutableStateFlow("Turn on Kindly assistant in Accessibility settings.") }).collectAsState()
                 Column(Modifier.fillMaxWidth().glass(radius = 14.dp, lifted = true).padding(12.dp)) {
                     Text("What it last heard", style = MaterialTheme.typography.labelLarge, color = Ember)
-                    Text(heard, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+                    Text(heard, style = MaterialTheme.typography.bodyMedium, color = Chalk)
                 }
-                Text(
-                    if (vm.sttEngine.recordsItself) {
-                        "Say it in one go: \"Kindly, open my messages\". Or say \"Kindly\", wait for the tone, then speak."
-                    } else {
-                        "Say \"Kindly\", wait for the tone, then say what you want. To say it all in one go, choose one of the Whisper speech engines below."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
             }
         }
 
-        SectionCard("Speech recognition") {
-            Column {
-                SttEngine.entries.forEach { engine ->
-                    Row(
-                        Modifier.fillMaxWidth().clickable { vm.selectSttEngine(engine) }.padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = vm.sttEngine == engine, onClick = { vm.selectSttEngine(engine) })
-                        Column {
-                            Text(engine.label, style = MaterialTheme.typography.bodyLarge)
-                            Text(engine.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        // For looking into "it misheard me": what the microphone captured last, and what was made of it.
+        val recording by LastHeard.latest.collectAsState()
+        recording?.let { last ->
+            SectionCard("Last recording") {
+                Text("\"${last.words.ifBlank { "nothing" }}\"", style = MaterialTheme.typography.bodyLarge, color = Chalk)
+                Text("${"%.1f".format(last.seconds)} s · ${last.from}", style = MaterialTheme.typography.bodySmall, color = Mist)
+                val context = LocalContext.current
+                OutlinedButton(onClick = { LastHeard.share(context.applicationContext) }) { Text("Share recording") }
+                Note("Kept in memory only, and replaced by the next one. It leaves the phone only if you share it.")
+            }
+        }
+
+        SectionCard("Speech recognition", unsaved = vm.sttUnsaved) {
+            Heading("What turns your voice into words")
+            SttEngine.entries.forEach { engine ->
+                val chosen = vm.sttEngine == engine
+                Pick(chosen, Modifier.fillMaxWidth(), onClick = { vm.selectSttEngine(engine) }) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        PickMark(chosen)
+                        Column(Modifier.padding(start = 12.dp)) {
+                            Text(engine.label, style = MaterialTheme.typography.titleSmall, color = Chalk)
+                            Text(engine.detail, style = MaterialTheme.typography.bodySmall, color = Mist)
                         }
                     }
                 }
             }
-            val downloading = vm.whisperDownload
-            if (downloading != null) {
-                Text("Downloading the speech model, $downloading%. This happens once.", color = Ember, style = MaterialTheme.typography.bodyMedium)
-            }
             vm.sttNote?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.tertiary) }
-            if (vm.sttEngine == SttEngine.LOCAL) {
-                Text("Model size", style = MaterialTheme.typography.bodyLarge)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    WhisperSize.entries.forEach { size ->
-                        Choice("${size.label} · ${size.megabytes} MB", vm.sttLocalSize == size) { vm.selectWhisperSize(size) }
-                    }
-                }
-                Text(
-                    "Small is quicker. Medium is more accurate, especially with names and accents, and takes about twice as long. Choosing one you don't have yet downloads it.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-            }
             if (vm.sttEngine == SttEngine.WHISPER) {
                 OutlinedTextField(
                     value = vm.sttBaseUrl,
@@ -864,7 +1321,7 @@ private fun VoiceSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                     value = vm.sttModel,
                     onValueChange = { vm.editStt(model = it) },
                     label = { Text("Transcription model") },
-                    supportingText = { Text("The name from that service's documentation, such as whisper-1 or whisper-large-v3.") },
+                    placeholder = { Text("whisper-1") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -882,45 +1339,59 @@ private fun VoiceSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                 value = vm.sttLanguage,
                 onValueChange = { vm.editStt(language = it) },
                 label = { Text("Language (optional)") },
-                supportingText = { Text("A code such as hi for Hindi or en for English. Leave empty to detect it.") },
+                supportingText = { Text("Such as hi or en. Empty detects it.") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (vm.sttUnsaved) {
-                    Button(onClick = vm::saveStt) { Text("Save") }
-                    Text("Not saved yet.", style = MaterialTheme.typography.bodySmall, color = colors.tertiary)
-                } else {
-                    SavedMark()
-                }
-            }
+            SaveBar(dirty = vm.sttUnsaved, saved = "Your speech service settings are saved.", onSave = vm::saveStt)
         }
         SectionCard("Voice") {
-            SwitchRow("Speak replies", "Answers and questions are read aloud.", vm.speakReplies, vm::updateSpeakReplies)
+            SwitchRow("Speak replies", "", vm.speakReplies, vm::updateSpeakReplies)
             SwitchRow(
                 "Keep the conversation going",
-                "After each task it listens for your next request, so you don't need to open Kindly again. Stay quiet and it stops.",
+                "",
                 vm.conversation,
                 vm::updateConversation,
             )
             SwitchRow(
                 "Answer prompts by voice",
-                "Say \"yes\" or \"no\" when it asks before sending or paying. Any voice nearby can answer, so turn this off in public.",
+                "Any voice nearby can answer. Turn this off in public.",
                 vm.voiceConfirm,
                 vm::updateVoiceConfirm,
             )
         }
+        SectionCard("Storage") {
+            val models = vm.stored()
+            if (models.isEmpty()) {
+                Text("No speech or voice models are stored on this phone.", style = MaterialTheme.typography.bodyMedium, color = Mist)
+            } else {
+                models.forEach { model ->
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Veil(0.05f)).padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(model.title, style = MaterialTheme.typography.titleSmall, color = Chalk)
+                            Note("${model.bytes / 1_000_000} MB" + if (model.inUse) " · in use" else " · not in use")
+                        }
+                        if (model.inUse) {
+                            Text("In use", style = MaterialTheme.typography.labelMedium, color = Mist)
+                        } else {
+                            Text(
+                                "Remove", style = MaterialTheme.typography.labelLarge, color = colors.error,
+                                modifier = Modifier.clip(RoundedCornerShape(50)).press(onClick = model.remove).padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+                if (models.any { it.inUse }) {
+                    Note("To remove a model that is in use, first switch to another speech engine above, or turn off \"Only respond to my voice\".")
+                }
+            }
+        }
         SectionCard("Controls over other apps") {
             SwitchRow(
                 "Keep a button on screen",
-                "Off, Kindly stays out of sight until you call it, then an orb appears at the bottom of the screen. On, a small round button also stays at the edge to tap when you want to talk.",
+                "",
                 vm.floatingButton,
                 vm::updateFloatingButton,
-            )
-            Text(
-                "Ways to call Kindly without the button: say \"Kindly\" (turn that on under Voice and speech), or tap the \"Talk to Kindly\" tile in quick settings. Tap the orb to cancel or stop.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
             )
         }
     EnrolmentDialog(vm)
@@ -930,27 +1401,26 @@ private fun VoiceSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
 private fun SafetySettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
     val colors = MaterialTheme.colorScheme
         SectionCard("Safety controls") {
-            Text("These switches take effect as soon as you change them.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             SwitchRow(
                 "Dry run",
-                "It says what it would do and touches nothing. Turn this off once you trust it.",
+                "Says what it would do and touches nothing.",
                 vm.dryRun,
                 vm::updateDryRun,
             )
             SwitchRow(
                 "Lock settings",
-                "Ask for your fingerprint or PIN before any change that gives it more room.",
+                "",
                 vm.protectSettings,
                 vm::updateProtectSettings,
             )
             Column {
                 Text("Daily request limit", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    "Stops a task that goes wrong from running up a bill. Used today: ${vm.usedToday} of ${vm.dailyLimit}.",
+                    "Used today: ${vm.usedToday} of ${vm.dailyLimit}",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                Choices(Modifier.padding(top = 4.dp)) {
                     listOf(100, 300, 1000).forEach { limit ->
                         Choice(limit.toString(), vm.dailyLimit == limit) { vm.updateDailyLimit(limit) }
                     }
@@ -965,7 +1435,7 @@ private fun CallSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
         SectionCard("Phone calls") {
             SwitchRow(
                 "Let Kindly place phone calls",
-                "Say \"call Priya\". It finds the number in your contacts on this phone and asks you before every call. The number is never sent to the model.",
+                "Asks before every call. The number is never sent to the model.",
                 vm.allowCalls,
             ) { on -> vm.updateAllowCalls(on) { if (on && !vm.callPermissions) onAskForCalls() } }
             if (vm.allowCalls && !vm.callPermissions) {
@@ -979,11 +1449,6 @@ private fun CallSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                     Button(onClick = onAskForCalls) { Text("Allow") }
                 }
             }
-            Text(
-                "Calls inside apps such as WhatsApp or Telegram need no switch: allow that app with Full help and ask.",
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-            )
         }
 }
 
@@ -997,24 +1462,18 @@ private fun RoutineSettings(vm: MainViewModel) {
     val parsed = Routines.parseTime(time)
 
     SectionCard("Your routines") {
-        Text(
-            "A routine is a request Kindly starts at a set time. It runs only when the phone is unlocked, waits if you are busy, " +
-                "and every step still follows your app permissions and Allow prompts.",
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant,
-        )
         if (vm.routines.isEmpty()) Text("None yet.", color = colors.onSurfaceVariant)
         vm.routines.forEach { routine ->
             Column(Modifier.fillMaxWidth().glass(radius = 16.dp, lifted = true).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(Routines.describe(routine).replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelLarge, color = Ember)
-                        Text(routine.text, style = MaterialTheme.typography.bodyLarge, color = Color.White)
+                        Text(routine.text, style = MaterialTheme.typography.bodyLarge, color = Chalk)
                     }
                     TextButton(onClick = { vm.removeRoutine(routine) }) { Text("Delete", color = colors.error) }
                 }
                 SwitchRow("On", "", routine.enabled) { vm.setRoutineEnabled(routine, it) }
-                SwitchRow("Ask before starting", "Off: it announces the routine and begins.", routine.askFirst) { vm.setRoutineAskFirst(routine, it) }
+                SwitchRow("Ask before starting", "", routine.askFirst) { vm.setRoutineAskFirst(routine, it) }
             }
         }
     }
@@ -1030,7 +1489,7 @@ private fun RoutineSettings(vm: MainViewModel) {
             supportingText = { Text(if (time.isBlank() || parsed != null) "24-hour clock, for example 8:30 or 18:00. It starts around that time." else "That isn't a time. Try 8:30 or 18:00.") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Choices {
             Choice("Every day", days == Routines.EVERY_DAY) { days = Routines.EVERY_DAY }
             Choice("Weekdays", days == Routines.WEEKDAYS) { days = Routines.WEEKDAYS }
             Choice("Weekends", days == Routines.WEEKENDS) { days = Routines.WEEKENDS }
@@ -1060,30 +1519,27 @@ private fun ProfileSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
             value = callMe, onValueChange = { callMe = it }, label = { Text("What should Kindly call you?") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (name != me.name || callMe != me.callMe) Button(onClick = { vm.saveIdentity(name, callMe) }) { Text("Save") } else SavedMark()
-            Text(
-                if (name != me.name || callMe != me.callMe) "Not saved yet." else if (me.displayName.isBlank()) "Tell Kindly your name, then tap Save." else "Saved as ${me.displayName}.",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (name != me.name || callMe != me.callMe) colors.tertiary else colors.onSurfaceVariant,
-            )
-        }
+        SaveBar(
+            dirty = name != me.name || callMe != me.callMe,
+            saved = if (me.displayName.isBlank()) "Type your name above." else "Saved. Kindly will call you ${me.displayName}.",
+            onSave = { vm.saveIdentity(name, callMe) },
+        )
         SwitchRow(
             "Let Kindly call me by name",
-            "It will address you as \"${me.displayName.ifBlank { "your name" }}\". That one word is sent with each request. Your full name is sent only when a request needs it, such as signing a message.",
+            "Your first name is sent with each request.",
             me.useName,
             vm::updateUseName,
         )
     }
 
     SectionCard("How Kindly speaks to you") {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Choices {
             Tone.entries.forEach { tone -> Choice(tone.label, me.tone == tone) { vm.updateTone(tone) } }
         }
         Text("Answers in", style = MaterialTheme.typography.bodyLarge)
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ReplyLanguage.entries.chunked(2).forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Choices {
                     pair.forEach { language -> Choice(language.label, me.language == language) { vm.updateReplyLanguage(language) } }
                 }
             }
@@ -1092,23 +1548,17 @@ private fun ProfileSettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
 
     EntryList(
         vm, title = "People", kind = EntryKind.PERSON,
-        intro = "Who you mean by \"my wife\" or \"mum\". Use the name exactly as it is saved in your contacts.",
+        intro = "Use the name exactly as saved in your contacts.",
         labelHint = "Who (wife, mum, boss)", valueHint = "Their name",
     )
     EntryList(
         vm, title = "Things to know", kind = EntryKind.THING,
-        intro = "Places, preferences and anything else, such as \"home\" or \"usual coffee\".",
+        intro = "",
         labelHint = "What (home, work)", valueHint = "The detail",
     )
 
     SectionCard("How this is shared") {
-        Text(
-            "Your profile is stored encrypted on this phone. For each request, Kindly works out on the phone which entries that " +
-                "request mentions and sends only those. Anything else has to be asked for by name, and every item shared is listed " +
-                "in Activity. Entries marked Private are never sent at all; they are only used on the phone, for example to find a contact to call.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.onSurfaceVariant,
-        )
+        Note("Stored encrypted on this phone. Only the entries a request mentions are sent. Private entries are never sent.")
     }
 }
 
@@ -1120,18 +1570,18 @@ private fun EntryList(vm: MainViewModel, title: String, kind: EntryKind, intro: 
     val entries = vm.profile.entries.filter { it.kind == kind }
 
     SectionCard(title) {
-        Text(intro, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        if (intro.isNotBlank()) Text(intro, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         if (entries.isEmpty()) Text("Nothing yet.", color = colors.onSurfaceVariant)
         entries.forEach { entry ->
             Column(Modifier.fillMaxWidth().glass(radius = 16.dp, lifted = true).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         if (entry.label != "note") Text(entry.label.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelLarge, color = Ember)
-                        Text(entry.value, style = MaterialTheme.typography.bodyLarge, color = Color.White)
+                        Text(entry.value, style = MaterialTheme.typography.bodyLarge, color = Chalk)
                     }
                     TextButton(onClick = { vm.removeProfileEntry(entry) }) { Text("Delete", color = colors.error) }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Choices {
                     Choice("Share when needed", !entry.private) { vm.setEntryPrivate(entry, false) }
                     Choice("Private", entry.private) { vm.setEntryPrivate(entry, true) }
                 }
@@ -1172,18 +1622,21 @@ private fun PrivacySettings(vm: MainViewModel, onAskForCalls: () -> Unit) {
                     else -> "Anyone holding the unlocked phone can widen what it may do."
                 },
             )
-            Shield(true, "Private details are masked", "Card numbers and one-time codes are hidden before anything is sent. Passwords are never read.")
+            Shield(
+                true, "Private details are masked",
+                "Hidden on this phone before anything is sent: card numbers, one-time codes and PINs, bank and ID numbers, passwords written in text, and keys or tokens. Password fields are never read.",
+            )
+            SwitchRow(
+                "Hide phone numbers and emails too",
+                "The model sees a placeholder instead. Some tasks may need more questions.",
+                vm.strictPrivacy,
+                vm::updateStrictPrivacy,
+            )
             Shield(true, "Stops when the phone locks", "It never acts behind the lock screen.")
             Shield(true, "Hidden from screenshots", "This app does not appear in screenshots, recordings or the recent-apps view.")
         }
         SectionCard("What leaves this phone") {
-            Text(
-                "While it works, the text on screen in your allowed apps goes to the model provider you chose, and " +
-                    "nowhere else. Speech is turned into text by your phone's own speech service. The activity history " +
-                    "stays on this phone. There are no accounts and no servers of ours.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.onSurfaceVariant,
-            )
+            Note("Sent to your model provider, only while a task runs: your request, the masked text of allowed apps, and the steps so far. Never sent: other apps, password fields, your contacts list, your keys, your voiceprint.")
         }
 }
 
@@ -1200,7 +1653,7 @@ private fun Shield(ok: Boolean, title: String, detail: String) {
         )
         Column {
             Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            Note(detail)
         }
     }
 }

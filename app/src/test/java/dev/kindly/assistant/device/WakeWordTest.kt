@@ -93,7 +93,8 @@ class WakeSpeechTest {
     private fun events(capture: WakeCapture, speech: ShortArray): List<WakeCapture.Event> {
         capture.reset()
         val room = { n: Int -> ShortArray(n) { ((it * 7919L) % 41 - 20).toShort() } }
-        val audio = room(16000) + speech + room(32000)
+        // Enough quiet afterwards for the capture to decide the speaker has finished.
+        val audio = room(16000) + speech + room(56000)
         val out = ArrayList<WakeCapture.Event>()
         var at = 0
         while (at + 320 <= audio.size) {
@@ -173,5 +174,50 @@ class VoiceLockTest {
     fun `a lock without a voiceprint is not usable, so nobody passes it`() {
         assertTrue(!VoiceLock(FloatArray(0), 0.44f).usable)
         assertTrue(VoiceLock(FloatArray(256) { 0.1f }, 0.44f).usable)
+    }
+}
+
+/** A spoken "stop" while Kindly works, with recorded voices. Skipped when no clips are supplied. */
+class StopWordTest {
+    private fun clips(prefix: String): List<File> =
+        System.getProperty("kindly.wakeClips")?.let { File(it).listFiles() }.orEmpty().filter { it.name.startsWith(prefix) && it.name.endsWith(".wav") }.sortedBy { it.name }
+
+    private fun spotter() = File("src/main/assets/wake").let { assets ->
+        KeywordSpotter(
+            File(assets, "encoder.onnx").readBytes(), File(assets, "decoder.onnx").readBytes(), File(assets, "joiner.onnx").readBytes(),
+            File(assets, "tokens.txt").readText(), StopListener.PHRASES, StopListener.THRESHOLD,
+        )
+    }
+
+    private fun heard(spotter: KeywordSpotter, clip: File): Boolean {
+        spotter.reset()
+        // A second of quiet after the clip, as there is in a room, so the last word can settle.
+        val audio = WakeFiles.pcm(clip) + ShortArray(16000)
+        var at = 0
+        while (at + 320 <= audio.size) {
+            if (spotter.accept(audio.copyOfRange(at, at + 320)) != null) return true
+            at += 320
+        }
+        return false
+    }
+
+    @Test
+    fun `stop is heard in every voice`() {
+        assumeTrue("stop clips not supplied", clips("stop-").isNotEmpty())
+        spotter().use { spotter ->
+            val missed = clips("stop-").filter { !heard(spotter, it) }.map { it.name }
+            println("stop heard in ${clips("stop-").size - missed.size} of ${clips("stop-").size}; missed: $missed")
+            assertTrue("missed: $missed", missed.size <= clips("stop-").size / 5)
+        }
+    }
+
+    @Test
+    fun `other speech, even shop, top and step, does not stop a task`() {
+        val others = clips("nstop-") + clips("neg-") + clips("kw-")
+        assumeTrue("clips not supplied", others.isNotEmpty())
+        spotter().use { spotter ->
+            val wrong = others.filter { heard(spotter, it) }.map { it.name }
+            assertEquals("stopped by: $wrong", emptyList<String>(), wrong)
+        }
     }
 }

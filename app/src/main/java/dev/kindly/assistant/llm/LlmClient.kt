@@ -1,15 +1,5 @@
 package dev.kindly.assistant.llm
 
-import com.anthropic.client.AnthropicClient
-import com.anthropic.client.okhttp.AnthropicOkHttpClient
-import com.anthropic.errors.AnthropicServiceException
-import com.anthropic.errors.RateLimitException
-import com.anthropic.models.beta.AnthropicBeta
-import com.anthropic.models.beta.messages.BetaBase64ImageSource
-import com.anthropic.models.beta.messages.BetaContentBlockParam
-import com.anthropic.models.beta.messages.BetaOutputConfig
-import com.anthropic.models.beta.messages.BetaStopReason
-import com.anthropic.models.beta.messages.MessageCreateParams
 import dev.kindly.assistant.core.UserFacingException
 import dev.kindly.assistant.data.Provider
 import dev.kindly.assistant.data.Settings
@@ -53,54 +43,37 @@ object LlmFactory {
     }
 }
 
-/** Claude, through the official Anthropic SDK. */
-private class AnthropicLlm(apiKey: String, private val model: String) : LlmClient {
-    private val client: AnthropicClient = AnthropicOkHttpClient.builder().apiKey(apiKey).build()
-
+/**
+ * Claude, through Anthropic's Messages API. It is one plain web request, the same way the other
+ * providers are reached, which keeps a large library out of the app.
+ */
+private class AnthropicLlm(private val apiKey: String, private val model: String) : LlmClient {
     override fun complete(system: String, user: String, picture: ByteArray?): String {
-        val builder = MessageCreateParams.builder()
-            .model(model)
-            .maxTokens(16000L)
-            .system(system)
-        if (picture == null) {
-            builder.addUserMessage(user)
-        } else {
-            val image = BetaBase64ImageSource.builder()
-                .mediaType(BetaBase64ImageSource.MediaType.IMAGE_JPEG)
-                .data(Base64.getEncoder().encodeToString(picture))
-                .build()
-            builder.addUserMessageOfContentBlockParams(listOf(BetaContentBlockParam.ofImage(image), BetaContentBlockParam.ofText(user)))
+        val content = JSONArray()
+        if (picture != null) {
+            content.put(
+                JSONObject().put("type", "image").put(
+                    "source",
+                    JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", Base64.getEncoder().encodeToString(picture)),
+                ),
+            )
         }
+        content.put(JSONObject().put("type", "text").put("text", user))
+        val body = JSONObject()
+            .put("model", model)
+            .put("max_tokens", 4096)
+            .put("system", system)
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
+        val headers = mapOf("x-api-key" to apiKey, "anthropic-version" to "2023-06-01")
+        val response = Http.postJson("https://api.anthropic.com/v1/messages", headers, body)
 
-        // Effort is the depth control on current models; Claude Haiku 4.5 rejects it.
-        if (!model.contains("haiku-4")) {
-            builder.outputConfig(BetaOutputConfig.builder().effort(BetaOutputConfig.Effort.MEDIUM).build())
-        }
-        // If a safety classifier declines a request, let the API retry it on a fallback model.
-        if (FALLBACK_MODELS.any { model == it }) {
-            builder.fallbacksDefault().addBeta(AnthropicBeta.SERVER_SIDE_FALLBACK_2026_07_01)
-        }
-
-        val message = try {
-            client.beta().messages().create(builder.build())
-        } catch (e: RateLimitException) {
-            throw LlmException("Claude is rate limited right now. Try again in a moment.")
-        } catch (e: AnthropicServiceException) {
-            throw LlmException("Claude returned an error (${e.statusCode()}): ${e.message.orEmpty().take(200)}")
-        } catch (e: Exception) {
-            throw LlmException("Could not reach Claude: ${e.message.orEmpty().take(200)}")
-        }
-
-        if (message.stopReason().orElse(null) == BetaStopReason.REFUSAL) {
-            throw LlmException("The model declined this request.")
-        }
-        return message.content().mapNotNull { block -> block.text().orElse(null)?.text() }.joinToString("")
-    }
-
-    private companion object {
-        val FALLBACK_MODELS = setOf(
-            "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
-        )
+        if (response.optString("stop_reason") == "refusal") throw LlmException("The model declined this request.")
+        val blocks = response.optJSONArray("content") ?: JSONArray()
+        val text = (0 until blocks.length()).mapNotNull { blocks.optJSONObject(it) }
+            .filter { it.optString("type") == "text" }
+            .joinToString("") { it.optString("text") }
+        if (text.isBlank()) throw LlmException("The model sent back an empty reply.")
+        return text
     }
 }
 

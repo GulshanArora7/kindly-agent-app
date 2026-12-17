@@ -133,23 +133,21 @@ class WakeListener(
         val config = stt()
         val voiceLock = lock()
         if (voiceLock != null && VoiceGuard.judge(context, event.whole, voiceLock).first != VoiceGuard.Verdict.OWNER) {
+            LastHeard.keep(event.whole, "(not transcribed: the voice check turned it away)", "hands-free")
             status.value = "Heard \"${WakeWord.NAME}\", but it was not your voice. Ignored."
             withContext(Dispatchers.Main) { onDropped("That didn't sound like my owner, so I ignored it.") }
             return
         }
         val began = System.currentTimeMillis()
         val words = try {
-            if (config.engine == SttEngine.LOCAL) {
-                WhisperModels.transcribe(context, config.localSize, event.request, config.language, config.hints)
-            } else {
-                Transcriber.transcribe(SpeechCapture.Clip(event.request).wav(), config)
-            }
+            Transcriber.transcribe(SpeechCapture.Clip(event.request).wav(), config)
         } catch (e: Exception) {
             val reason = (e as? UserFacingException)?.message ?: "Speech recognition failed."
             status.value = "Heard \"${WakeWord.NAME}\", but the request could not be worked out: $reason"
             withContext(Dispatchers.Main) { onDropped(reason) }
             return
         }
+        LastHeard.keep(event.whole, words, "hands-free")
         val took = (System.currentTimeMillis() - began) / 100 / 10.0
         // If a trace of the name was left at the front of the clip, drop it.
         val request = (WakeWord.match(words) ?: words).trim().trim(',', '.', ' ')
