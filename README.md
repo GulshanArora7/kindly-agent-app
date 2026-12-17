@@ -22,6 +22,13 @@
 
 <p align="center"><sub>Assistant · Session · Light theme · Per-app permissions and shortcuts · Activity</sub></p>
 
+<p align="center">
+  <a href="docs/user-guide.md"><b>User guide</b></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#security">Security</a> ·
+  <a href="docs/security-design.md">Security design</a>
+</p>
+
 ---
 
 Tell Kindly what you want, by voice or by typing, and it does it in your apps: it opens them,
@@ -177,6 +184,9 @@ or through any file transfer. Then open Kindly and follow its "Get ready" card:
 
 Try a request while dry run is still on: Kindly describes each step without performing it. Turn
 dry run off in Settings when you are ready.
+
+**New to Kindly?** The [user guide](docs/user-guide.md) walks through setup, getting a model
+key, adding apps, talking to it, and what to do when something goes wrong.
 
 <details>
 <summary>Why isn't it on Google Play?</summary>
