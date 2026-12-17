@@ -78,6 +78,10 @@ android {
                 // Optional: -PspeakerSamples=<folder with the model and sample recordings> runs the voice check.
                 it.systemProperty("kindly.speakerSamples", (project.findProperty("speakerSamples") ?: "").toString())
                 it.systemProperty("kindly.wakeClips", (project.findProperty("wakeClips") ?: "").toString())
+                // Robolectric takes the Android runtimes from the folder Gradle filled, and does not go online itself.
+                it.dependsOn("fetchRobolectricRuntimes")
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric-runtimes").get().asFile.absolutePath)
             }
         }
     }
@@ -94,6 +98,22 @@ android {
             )
         }
     }
+}
+
+// The screen tests run on Robolectric, which needs a copy of Android itself: two files of 150 to
+// 200 MB. Left to itself Robolectric downloads them in the middle of a test run, with no second
+// try, and one failed download fails every screen test. Gradle fetches them instead: it retries,
+// checks them and keeps them between builds.
+//
+// The Android versions the tests run against (14 and 15), in the builds Robolectric 4.14.1 expects.
+// Each is asked for on its own: asked for together, Gradle would keep only the newer one.
+val robolectricRuntimes = listOf("14-robolectric-10818077-i7", "15-robolectric-12650502-i7").map { version ->
+    configurations.detachedConfiguration(dependencies.create("org.robolectric:android-all-instrumented:$version")).apply { isTransitive = false }
+}
+
+tasks.register<Copy>("fetchRobolectricRuntimes") {
+    from(robolectricRuntimes)
+    into(layout.buildDirectory.dir("robolectric-runtimes"))
 }
 
 dependencies {

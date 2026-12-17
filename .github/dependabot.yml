@@ -1,7 +1,12 @@
 version: 2
 updates:
-  # Keeps the pinned GitHub Actions current, with the new commit and version in one pull request.
+  # The build's GitHub Actions are pinned to exact commits, so they cannot change under us.
+  # Dependabot proposes newer ones: once a month, all together in a single pull request.
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]
