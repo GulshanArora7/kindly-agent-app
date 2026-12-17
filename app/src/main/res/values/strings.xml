@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kindly</string>
+    <string name="service_label">Kindly assistant</string>
+    <string name="service_description">Lets Kindly read the screen and tap, scroll and type for you, only inside the apps you put on its allowed list. Screen text from those apps is sent to the AI model you chose.</string>
+    <string name="tile_label">Talk to Kindly</string>
+</resources>
