@@ -5,11 +5,17 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import dev.kindly.assistant.core.AppPolicy
+import dev.kindly.assistant.core.Catalog
+import dev.kindly.assistant.web.SearchChoice
+import dev.kindly.assistant.core.Reach
 import dev.kindly.assistant.core.EntryKind
 import dev.kindly.assistant.core.Profile
 import dev.kindly.assistant.core.ProfileEntry
 import dev.kindly.assistant.core.ReplyLanguage
 import dev.kindly.assistant.core.Routine
+import dev.kindly.assistant.core.Patience
+import dev.kindly.assistant.core.Trigger
+import dev.kindly.assistant.core.Triggers
 import dev.kindly.assistant.core.Tone
 import dev.kindly.assistant.core.VoiceStrictness
 import dev.kindly.assistant.core.Voiceprint
@@ -68,6 +74,11 @@ class Settings(context: Context) {
     var protectSettings: Boolean
         get() = prefs.getBoolean("protect_settings", true)
         set(value) = prefs.edit().putBoolean("protect_settings", value).apply()
+
+    /** Keep the steps of a task that worked and replay them next time, with every step still checked. On unless switched off. */
+    var savedRoutes: Boolean
+        get() = prefs.getBoolean("saved_routes", true)
+        set(value) = prefs.edit().putBoolean("saved_routes", value).apply()
 
     /** The most model requests allowed in one day, so a task that goes wrong cannot run up a bill. */
     var dailyLimit: Int
@@ -142,10 +153,35 @@ class Settings(context: Context) {
         prefs.edit().putString("routines", arr.toString()).apply()
     }
 
+    /** Notification triggers. The sender names stay on the phone, in these preferences only. */
+    fun triggers(): List<Trigger> = Triggers.fromJson(prefs.getString("triggers", null))
+
+    fun saveTriggers(list: List<Trigger>) = prefs.edit().putString("triggers", Triggers.toJson(list)).apply()
+
     /** Listen for "Kindly, ..." while the phone is unlocked. Off until switched on. */
     var wakeWord: Boolean
         get() = prefs.getBoolean("wake_word", false)
         set(value) = prefs.edit().putBoolean("wake_word", value).apply()
+
+    /**
+     * Say "Kindly" or "stop" to cut Kindly off while it is talking. Off until chosen; turning on
+     * hands-free offers it on, but it is its own switch because it keeps the microphone open
+     * while Kindly speaks.
+     */
+    var interruptByVoice: Boolean
+        get() = prefs.getBoolean("interrupt_by_voice", false)
+        set(value) = prefs.edit().putBoolean("interrupt_by_voice", value).apply()
+
+    /**
+     * Answer to the name on a locked phone, for the few things that touch no app: taking a
+     * reminder or a note, and looking something up. Off until the owner switches it on.
+     */
+    var wakeWhileLocked: Boolean
+        get() = prefs.getBoolean("wake_while_locked", false)
+        set(value) = prefs.edit().putBoolean("wake_while_locked", value).apply()
+
+    /** True once the owner (or turning on hands-free) has made a choice, so a default is not applied over it. */
+    val interruptChosen: Boolean get() = prefs.contains("interrupt_by_voice")
 
     // ---- Only respond to my voice ----
 
@@ -156,6 +192,11 @@ class Settings(context: Context) {
     var voiceStrictness: VoiceStrictness
         get() = runCatching { VoiceStrictness.valueOf(prefs.getString("voice_strictness", null) ?: "") }.getOrDefault(VoiceStrictness.BALANCED)
         set(value) = prefs.edit().putString("voice_strictness", value.name).apply()
+
+    /** How long Kindly waits while the owner speaks a request. Normal until chosen; an unknown stored value reads as Normal. */
+    var patience: Patience
+        get() = Patience.from(prefs.getString("patience", null))
+        set(value) = prefs.edit().putString("patience", value.name).apply()
 
     /** The owner's voiceprint, stored encrypted. Null until a voice has been set up. */
     var voiceprint: FloatArray?
@@ -333,6 +374,30 @@ class Settings(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    // ---- Phone tools: things Kindly can do that belong to no single app. All off until switched on. ----
+
+    fun toolReach(id: String): Reach =
+        Reach.entries.firstOrNull { it.name == prefs.getString("tool_$id", null) } ?: Reach.OFF
+
+    fun setToolReach(id: String, reach: Reach) = prefs.edit().putString("tool_$id", reach.name).apply()
+
+    fun toolReaches(): Map<String, Reach> = Catalog.TOOLS.associate { it.id to toolReach(it.id) }.filterValues { it != Reach.OFF }
+
+    // Web answers: which search service to use, and the key for the one that needs it (stored encrypted, like the model keys).
+    var searchUsesBrave: Boolean
+        get() = prefs.getBoolean("search_brave", false)
+        set(value) = prefs.edit().putBoolean("search_brave", value).apply()
+
+    var searchKey: String
+        get() = prefs.getString("search_key", null)?.let { runCatching { Crypto.decrypt(it) }.getOrDefault("") } ?: ""
+        set(value) {
+            val editor = prefs.edit()
+            if (value.isBlank()) editor.remove("search_key") else editor.putString("search_key", Crypto.encrypt(value.trim()))
+            editor.apply()
+        }
+
+    fun searchChoice() = SearchChoice(searchUsesBrave, searchKey)
+
     fun savePolicies(list: List<AppPolicy>) {
         val arr = JSONArray()
         list.forEach { p ->
@@ -353,7 +418,8 @@ class Settings(context: Context) {
     }
 }
 
-private object Crypto {
+/** Also used by the stores that keep the owner's own words (reminders and notes), so they are encrypted the same way. */
+internal object Crypto {
     private const val ALIAS = "kindly_api_keys"
     private const val IV_BYTES = 12
 
