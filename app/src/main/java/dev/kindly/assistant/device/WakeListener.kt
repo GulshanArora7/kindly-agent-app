@@ -5,6 +5,7 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import dev.kindly.assistant.core.Patience
 import dev.kindly.assistant.core.UserFacingException
 import dev.kindly.assistant.core.WakeWord
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +32,10 @@ class WakeListener(
     private val mayListen: () -> Boolean,
     private val stt: () -> SttConfig,
     private val lock: () -> VoiceLock?,
+    /** How long a pause ends a request, read afresh for each one. */
+    private val patience: () -> Patience = { Patience.QUICK },
+    /** The request ran to the longest that is listened for in one breath. Called, with the words, just before [onCalled]. Main thread. */
+    private val onRanLong: (String) -> Unit = {},
     /** The name has just been heard and the request is being listened to. Main thread. */
     private val onName: () -> Unit,
     /** The request that followed the name; empty when only the name was said. Main thread. */
@@ -86,7 +91,7 @@ class WakeListener(
 
     /** Keeps the microphone open until the name is heard and the request after it is complete. */
     @SuppressLint("MissingPermission")
-    private suspend fun listen(spotter: KeywordSpotter): WakeCapture.Event? {
+    private suspend fun listen(spotter: NameSpotter): WakeCapture.Event? {
         val minimum = AudioRecord.getMinBufferSize(WakeCapture.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         if (minimum <= 0) throw UserFacingException("The microphone could not be opened.")
         val recorder = AudioRecord(
@@ -97,7 +102,7 @@ class WakeListener(
             recorder.release()
             throw UserFacingException("The microphone could not be opened. Open Kindly and allow the microphone.")
         }
-        val capture = WakeCapture(spotter, oneBreath = stt().engine.recordsItself)
+        val capture = WakeCapture(spotter, oneBreath = stt().engine.recordsItself, patience = patience())
         val slice = ShortArray(WakeCapture.SLICE)
         var named = false
         try {
@@ -156,7 +161,10 @@ class WakeListener(
         } else {
             "Heard \"${WakeWord.NAME}\", then \"${request.take(60)}\" (${took}s to work out)."
         }
-        withContext(Dispatchers.Main) { onCalled(request) }
+        withContext(Dispatchers.Main) {
+            if (event.ranLong && request.isNotBlank()) onRanLong(request)
+            onCalled(request)
+        }
         delay(1000)
     }
 

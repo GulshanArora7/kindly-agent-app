@@ -12,8 +12,11 @@ settings worth knowing. It uses the names of buttons and settings as they appear
 - [7. Answering its questions](#7-answering-its-questions)
 - [8. Speech and the voice check](#8-speech-and-the-voice-check)
 - [9. Safety settings](#9-safety-settings)
-- [10. Shortcuts, routines and your profile](#10-shortcuts-routines-and-your-profile)
-- [11. When something goes wrong](#11-when-something-goes-wrong)
+- [10. Shortcuts, saved routes and your profile](#10-shortcuts-saved-routes-and-your-profile)
+- [11. Tools: notifications, reminders and web answers](#11-tools-notifications-reminders-and-web-answers)
+- [12. Things that start by themselves](#12-things-that-start-by-themselves)
+- [13. Shopping, ordering and booking](#13-shopping-ordering-and-booking)
+- [14. When something goes wrong](#14-when-something-goes-wrong)
 
 ## 1. Install it
 
@@ -64,6 +67,11 @@ that provider for what you use. A typical request costs a fraction of a cent wit
 for every step, so a model that thinks for a long time makes every task slow.
 
 Your key is stored encrypted on your phone and is sent only to the provider you chose.
+
+**A model on your own computer.** If you run Ollama or LM Studio at home, choose **Custom** and
+enter its address, such as `http://192.168.1.20:11434/v1`. Plain `http` is accepted only for an
+address on your home network. The screen warns you that this connection is not encrypted: use
+it only on a network you trust. It does not work away from home.
 
 ## 4. Add your apps
 
@@ -117,7 +125,7 @@ for your fingerprint or PIN, because this gives Kindly more room.
 
 **From anywhere, hands-free**
 
-Switch on **Settings → Voice and speech → Say "Kindly" to start**. Then, with the phone unlocked
+Switch on **Settings → Hands-free → Say "Kindly" to start**. Then, with the phone unlocked
 and the screen on:
 
 1. Say "Kindly".
@@ -127,10 +135,26 @@ and the screen on:
 An orb rises at the bottom of the screen while it listens and works. The name is recognised on
 your phone; nothing is sent anywhere until a request follows it.
 
-**Stopping**
+On the same page:
+
+- **Keep a button on screen** puts a small round button over your other apps, to tap and talk
+  without saying the name.
+- **Answer on the lock screen** lets Kindly answer to its name while the phone is locked, as
+  long as the screen is lit. There it will only take a reminder or a note and look something
+  up. It opens no app and reads no messages until you unlock. It does not listen while the
+  screen is dark.
+
+**Long requests.** Kindly waits through a pause in the middle of a sentence. If it still cuts
+you off, choose **Patient** under Settings → Voice and speech → "How long Kindly waits while
+you speak".
+
+**Stopping and interrupting**
 
 - Tap the orb. It shows a stop mark while Kindly is working.
 - With hands-free on, say "stop".
+- With **Interrupt Kindly by voice** on (Settings → Hands-free), you can cut in while it is
+  talking: "stop" stops it, and "Kindly" stops it and listens for what you say next. Other words
+  do not interrupt it.
 
 Kindly also stops by itself when the phone locks or a call starts.
 
@@ -144,6 +168,12 @@ to do, with **Allow** and **Cancel**.
 
 If "Only respond to my voice" is on, say **"yes, go ahead"** and not only "yes". One word is too
 short for Kindly to recognise your voice. If it does not accept your answer, tap Allow.
+
+The card shows the whole text that is about to be typed or sent. A long one scrolls.
+
+**Paying is different.** Kindly never presses the final Pay, Place order or Book now button,
+even if you say yes. It gets everything ready and tells you to press that button yourself. See
+[section 13](#13-shopping-ordering-and-booking).
 
 ## 8. Speech and the voice check
 
@@ -162,12 +192,12 @@ Start with the first. If it does not understand you well, try the others.
 
 This makes Kindly ignore other people, a television or a child.
 
-1. Under Voice and speech, tap **Set up my voice**.
+1. Under Settings → Hands-free, tap **Set up my voice**.
 2. Say the four short phrases it shows, in your normal voice, somewhere quiet. Speak only when
    it says "Listening now".
 3. The check switches on when it finishes.
 
-With the phone's own speech engines this needs Android 13 or later. If Kindly turns you away too
+The voice check and its settings are under **Settings → Hands-free**. With the phone's own speech engines this needs Android 13 or later. If Kindly turns you away too
 often, choose **Relaxed**. If other voices get through, choose **Strict**.
 
 ## 9. Safety settings
@@ -188,16 +218,21 @@ Under **Settings → Privacy**:
 
 A small "i" in the corner of a card shows a short note about the settings in it.
 
-## 10. Shortcuts, routines and your profile
+## 10. Shortcuts, saved routes and your profile
 
 **Shortcuts.** For some apps Kindly can take a quicker route than tapping, for example adding a
 calendar event or setting an alarm. Open the app's row in the Apps tab and choose
 **Screen + shortcuts**. If the option is not there, that app has no shortcuts and works through
 the screen.
 
-**Routines.** Under **Settings → Routines** you can have Kindly start a request at a set time on
-chosen days, such as reading your calendar each morning. A routine runs only when the phone is
-unlocked.
+Shopping apps that are known to need it (Amazon and Flipkart) open straight on their results
+page when you ask Kindly to search in them, and YouTube has its own shortcut too.
+
+**Saved routes.** When the same kind of request has worked twice the same way, Kindly remembers
+the taps and repeats them the third time without asking the model for each one, which is much
+quicker. Every repeated step is still checked, and sending still asks you. Under **Settings →
+Privacy → Saved routes** you can see what it has learned ("Learning" or "Ready"), delete any
+of it, or switch the feature off. Nothing from your screen is kept: no names, no messages.
 
 **Profile.** Under **Settings → Profile** you can tell Kindly your name and who you mean by
 words like "my wife" or "mum". Use each person's name exactly as it is saved in your contacts.
@@ -209,15 +244,110 @@ Kindly place phone calls**. Kindly asks before every call.
 **Look and size.** On the Settings tab, the **Appearance** card lets you choose Plum, Ember or
 Light, and Compact, Regular or Large.
 
-## 11. When something goes wrong
+## 11. Tools: notifications, reminders and web answers
+
+Tools are things Kindly can do without opening an app. Each is off until you switch it on
+under **Settings → Tools**, and switching one on asks for your fingerprint or PIN.
+
+**Notifications.** "What did I miss?", "Any message from Sam?", "Reply to Sam that I'm on my
+way."
+
+1. Set Notifications to **Look only** (read) or **Look and act** (also reply and clear).
+2. Tap **Give notification access** and switch Kindly on in Android's list.
+3. If Android says the setting is restricted for your security: tap **Open Kindly's App info**,
+   tap the three dots at the top right, choose **Allow restricted settings**, then go back and
+   do step 2 again. This is the same step as for the accessibility switch.
+
+Kindly reads notifications only from apps on your allowed list, and never from banking or
+payment apps. A reply always asks you first. Without notification access, Kindly has to open
+each app and read its screen, which is slow.
+
+**Reminders and notes.** "Remind me at 6 to call the bank", "Note that the plumber comes
+Tuesday", "What are my reminders?" They are kept inside Kindly, encrypted on your phone.
+
+- The first time you open this card, allow notifications, or a reminder cannot tell you it is
+  due. If the card also says reminders may arrive late, tap **Allow** beside it.
+- A due reminder shows a notification with **Done** and **In 10 minutes**, and is said aloud,
+  also on a locked phone.
+- The card lists your reminders and notes, each with a delete button.
+
+**Web answers.** "What's the weather tomorrow?", "Is the pharmacy on MG Road open?" Kindly
+searches, reads a page and answers with the names of the sites, without opening the browser.
+Search works with no key. For steadier results you can add your own Brave Search key in the
+card.
+
+## 12. Things that start by themselves
+
+Under **Settings → Routines and triggers**:
+
+**Routines** start a request at a set time on chosen days, such as reading your calendar each
+morning. A routine runs only when the phone is unlocked.
+
+**Triggers** start a request when a notification arrives: "When Mum messages on WhatsApp, read
+it to me." Choose the app, optionally type the sender's name exactly as it shows in the
+notification, and type what Kindly should do. Triggers need the Notifications tool switched on.
+
+- "Sam" does not match "Sam Office". The words of the message are never used to decide.
+- A task started by a trigger may read and speak. Anything that taps, types or sends asks you
+  first, and only a tap on Allow counts.
+- If the phone is locked, in a call or busy, nothing happens; the notification is still there.
+- A trigger fires at most a few times an hour, so a burst of messages does not flood you.
+
+## 13. Shopping, ordering and booking
+
+Kindly can search your shopping, food, cab and travel apps, compare prices between two of them,
+fill a cart and get a booking ready: "Which is cheaper for this, Amazon or Flipkart?", "Order
+my usual from Domino's", "Flights to Mumbai on Friday".
+
+- It notes the price, fees and total on each screen before leaving it, and reports only what it
+  read.
+- **It stops at the final button.** When everything is ready it tells you so, and you press
+  Pay, Place order or Book now yourself. The Activity tab shows that step as "Handed back".
+- It never types a card number, an expiry date, a CVV, a PIN or a one-time code.
+
+A long errand is many steps. A stronger model does it better than a small fast one.
+
+## 14. When something goes wrong
+
+**"What did I miss?" is slow, or opens every app**
+
+- Kindly cannot see your notifications. Follow the three steps under Notifications in
+  [section 11](#11-tools-notifications-reminders-and-web-answers).
+
+**A reminder did not arrive**
+
+- Open Settings → Tools → Reminders and notes and tap **Allow** on any line asking for
+  permission. A reminder set while that was missing is listed as "overdue".
+
+**It opens the browser for a simple question**
+
+- Switch on Web answers under Settings → Tools.
+
+**It stops at the Pay button**
+
+- That is by design. Kindly prepares, and you press the final button.
+
+**Which build do I have?**
+
+- The last line of the Settings list shows the version, and for a test build when it was built.
 
 **It does not hear me, or hears the wrong words**
 
 - Try another engine under Speech recognition. The phone's speech service works best on most
   phones.
 - When Kindly makes the recording itself (with Whisper through a service, or with the voice
-  check on), a **Last recording** card appears under Voice and speech. It shows the words Kindly
+  check on), a **Last recording** card appears under Hands-free. It shows the words Kindly
   made of what you said, and lets you share the recording when reporting a problem.
+
+**It stops listening before I finish**
+
+- Open Settings → Voice and speech and choose **Patient** under "How long Kindly waits while you
+  speak". Normal gives long requests more room than before; Patient waits longer still, and
+  listens on after most requests so you can stop and think. Quick keeps the short pause.
+- A request can run for up to a minute (45 seconds if said in one breath after "Kindly"). If you
+  are still speaking at that point Kindly tells you where it stopped and acts on what it heard;
+  say the rest when it asks "Anything else?".
+- Answers to a yes-or-no question always end quickly, whatever the setting.
 
 **It says "That didn't sound like my owner"**
 
